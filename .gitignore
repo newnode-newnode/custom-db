@@ -1,0 +1,7 @@
+db_engine
+db.wal
+db.ckpt
+*.log
+.DS_Store
+test_assertions.sh
+new.md
