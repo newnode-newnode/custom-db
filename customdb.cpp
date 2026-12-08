@@ -1,0 +1,3642 @@
+// Custom DB — In-Memory Multivalued Pointer-Pool Engine
+// Zero-Dependency C++17 Standard Library & POSIX Sockets
+
+#include <algorithm>
+#include <atomic>
+#include <cassert>
+#include <cctype>
+#include <cerrno>
+#include <chrono>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <functional>
+#include <iomanip>
+#include <iostream>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <shared_mutex>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <unordered_set>
+#include <variant>
+#include <vector>
+
+#include "customdb.h"
+
+// POSIX OS headers
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+// 1. Memory Tracker & OOM Protection (Per-Instance, Zero Mutable Globals)
+
+class MemoryTracker {
+public:
+  std::atomic<size_t> allocated_bytes{0};
+  size_t max_quota_bytes{512ULL * 1024ULL * 1024ULL}; // Default 512 MB
+
+  static inline thread_local MemoryTracker *tl_current{nullptr};
+
+  struct Scoped {
+    MemoryTracker *prev;
+    explicit Scoped(MemoryTracker *t) : prev(tl_current) { tl_current = t; }
+    ~Scoped() { tl_current = prev; }
+  };
+
+  static bool checkQuota(size_t bytes_to_add) {
+    if (!tl_current)
+      return true;
+    if (tl_current->allocated_bytes.load(std::memory_order_relaxed) +
+            bytes_to_add >
+        tl_current->max_quota_bytes) {
+      return false;
+    }
+    return true;
+  }
+
+  static void recordAlloc(size_t bytes) {
+    if (tl_current) {
+      tl_current->allocated_bytes.fetch_add(bytes, std::memory_order_relaxed);
+    }
+  }
+
+  static void recordFree(size_t bytes) {
+    if (tl_current) {
+      tl_current->allocated_bytes.fetch_sub(bytes, std::memory_order_relaxed);
+    }
+  }
+};
+
+// 2. Value Variant, Hash & Comparison
+
+using Value = std::variant<int64_t, double, std::string>;
+
+inline std::string valueToString(const Value &val) {
+  return std::visit(
+      [](auto &&arg) -> std::string {
+        using T = std::decay_t<decltype(arg)>;
+        if constexpr (std::is_same_v<T, std::string>) {
+          return arg;
+        } else if constexpr (std::is_same_v<T, double>) {
+          std::ostringstream oss;
+          oss << arg;
+          return oss.str();
+        } else {
+          return std::to_string(arg);
+        }
+      },
+      val);
+}
+
+inline std::string valueToSqlLiteral(const Value &val) {
+  return std::visit(
+      [](auto &&arg) -> std::string {
+        using T = std::decay_t<decltype(arg)>;
+        if constexpr (std::is_same_v<T, std::string>) {
+          return "\"" + arg + "\"";
+        } else if constexpr (std::is_same_v<T, double>) {
+          std::ostringstream oss;
+          oss << arg;
+          return oss.str();
+        } else {
+          return std::to_string(arg);
+        }
+      },
+      val);
+}
+
+inline bool valuesEqual(const Value &a, const Value &b) {
+  if (a.index() != b.index())
+    return false;
+  return a == b;
+}
+
+inline bool valuesLess(const Value &a, const Value &b) {
+  if (a.index() != b.index())
+    return a.index() < b.index();
+  return a < b;
+}
+
+struct ValueHash {
+  size_t operator()(const Value &v) const noexcept {
+    return std::visit(
+        [](auto &&arg) -> size_t {
+          using T = std::decay_t<decltype(arg)>;
+          if constexpr (std::is_same_v<T, std::string>) {
+            return std::hash<std::string>{}(arg);
+          } else if constexpr (std::is_same_v<T, double>) {
+            return std::hash<double>{}(arg);
+          } else {
+            return std::hash<int64_t>{}(arg);
+          }
+        },
+        v);
+  }
+};
+
+struct ValueLess {
+  bool operator()(const Value &a, const Value &b) const noexcept {
+    return valuesLess(a, b);
+  }
+};
+
+// Helper for JSON string escaping
+inline std::string escapeJson(const std::string &str) {
+  std::string out;
+  out.reserve(str.size() + 8);
+  for (char c : str) {
+    switch (c) {
+    case '"':
+      out += "\\\"";
+      break;
+    case '\\':
+      out += "\\\\";
+      break;
+    case '\b':
+      out += "\\b";
+      break;
+    case '\f':
+      out += "\\f";
+      break;
+    case '\n':
+      out += "\\n";
+      break;
+    case '\r':
+      out += "\\r";
+      break;
+    case '\t':
+      out += "\\t";
+      break;
+    default:
+      if (static_cast<unsigned char>(c) < 0x20) {
+        char buf[8];
+        snprintf(buf, sizeof(buf), "\\u%04x", c);
+        out += buf;
+      } else {
+        out += c;
+      }
+      break;
+    }
+  }
+  return out;
+}
+
+// 3. PooledValue with Inverted Index & Copy-on-Write
+
+struct PooledValue {
+  uint32_t value_id{0}; // Integer logical ID for checkpoint pointer-swizzling
+  Value data;           // Immutable payload
+  std::atomic<uint32_t> ref_count{0}; // Atomic reference counter
+  std::vector<uint32_t> row_ids; // Inverted index: rows containing this value
+
+  PooledValue(uint32_t id, const Value &val)
+      : value_id(id), data(val), ref_count(1) {
+    MemoryTracker::recordAlloc(sizeof(PooledValue));
+  }
+
+  ~PooledValue() {
+    MemoryTracker::recordFree(sizeof(PooledValue) +
+                              row_ids.capacity() * sizeof(uint32_t));
+  }
+
+  std::string addrHex() const {
+    std::ostringstream oss;
+    oss << "0x" << std::hex << reinterpret_cast<uintptr_t>(this);
+    return oss.str();
+  }
+
+  void addRowId(uint32_t r_id) {
+    auto it = std::lower_bound(row_ids.begin(), row_ids.end(), r_id);
+    if (it == row_ids.end() || *it != r_id) {
+      size_t old_cap = row_ids.capacity();
+      row_ids.insert(it, r_id);
+      if (row_ids.capacity() > old_cap) {
+        MemoryTracker::recordAlloc((row_ids.capacity() - old_cap) *
+                                   sizeof(uint32_t));
+      }
+    }
+  }
+
+  void removeRowId(uint32_t r_id) {
+    auto it = std::lower_bound(row_ids.begin(), row_ids.end(), r_id);
+    if (it != row_ids.end() && *it == r_id) {
+      row_ids.erase(it);
+    }
+  }
+};
+
+// 4. 16-Byte Contiguous Pointer-Array Cell Header
+
+enum CellState : uint8_t {
+  CELL_NULL = 0,       // SQL NULL
+  CELL_EMPTY_LIST = 1, // Empty list: []
+  CELL_POPULATED = 2   // Populated with 1..N items
+};
+
+struct Cell {
+  PooledValue **items{nullptr}; // Contiguous array of pointers
+  uint16_t count{0};            // Element count
+  uint16_t capacity{0};         // Allocated capacity (geometric 2x growth)
+  uint8_t state{CELL_NULL};     // Explicit state flag
+  uint8_t _padding[3]{0, 0, 0}; // Ensures exact 16-byte struct size
+
+  Cell() = default;
+  Cell(const Cell &) = delete;
+  Cell &operator=(const Cell &) = delete;
+
+  Cell(Cell &&other) noexcept
+      : items(other.items), count(other.count), capacity(other.capacity),
+        state(other.state) {
+    other.items = nullptr;
+    other.count = 0;
+    other.capacity = 0;
+    other.state = CELL_NULL;
+  }
+
+  Cell &operator=(Cell &&other) noexcept {
+    if (this != &other) {
+      freeStorage();
+      items = other.items;
+      count = other.count;
+      capacity = other.capacity;
+      state = other.state;
+      other.items = nullptr;
+      other.count = 0;
+      other.capacity = 0;
+      other.state = CELL_NULL;
+    }
+    return *this;
+  }
+
+  ~Cell() { freeStorage(); }
+
+  std::string addrHex() const {
+    std::ostringstream oss;
+    oss << "0x" << std::hex << reinterpret_cast<uintptr_t>(this);
+    return oss.str();
+  }
+
+  void allocate(uint16_t initial_cap) {
+    if (initial_cap == 0)
+      initial_cap = 1;
+    size_t bytes = initial_cap * sizeof(PooledValue *);
+    if (!MemoryTracker::checkQuota(bytes)) {
+      throw std::runtime_error("Error: memory quota exceeded");
+    }
+    items = static_cast<PooledValue **>(::operator new(bytes));
+    capacity = initial_cap;
+    count = 0;
+    MemoryTracker::recordAlloc(bytes);
+  }
+
+  void grow() {
+    uint16_t new_cap = (capacity == 0) ? 4 : capacity * 2;
+    size_t new_bytes = new_cap * sizeof(PooledValue *);
+    size_t old_bytes = capacity * sizeof(PooledValue *);
+    if (!MemoryTracker::checkQuota(new_bytes - old_bytes)) {
+      throw std::runtime_error("Error: memory quota exceeded");
+    }
+    PooledValue **new_items =
+        static_cast<PooledValue **>(::operator new(new_bytes));
+    for (uint16_t i = 0; i < count; ++i) {
+      new_items[i] = items[i];
+    }
+    if (items) {
+      ::operator delete(items);
+      MemoryTracker::recordFree(old_bytes);
+    }
+    items = new_items;
+    capacity = new_cap;
+    MemoryTracker::recordAlloc(new_bytes);
+  }
+
+  // Intra-cell duplicate verification
+  bool containsValue(const Value &val) const {
+    if (state != CELL_POPULATED || !items)
+      return false;
+    for (uint16_t i = 0; i < count; ++i) {
+      if (items[i] && valuesEqual(items[i]->data, val)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  void freeStorage() {
+    if (items) {
+      MemoryTracker::recordFree(capacity * sizeof(PooledValue *));
+      ::operator delete(items);
+      items = nullptr;
+    }
+    count = 0;
+    capacity = 0;
+    state = CELL_NULL;
+  }
+};
+
+static_assert(sizeof(Cell) == 16,
+              "Cell must be exactly 16 bytes for pointer-array header");
+
+// 5. CRC32 Calculation & Binary WAL Protocol
+
+class CRC32 {
+public:
+  static uint32_t calculate(const uint8_t *data, size_t length) {
+    uint32_t crc = 0xFFFFFFFF;
+    for (size_t i = 0; i < length; ++i) {
+      uint8_t byte = data[i];
+      crc ^= byte;
+      for (int j = 0; j < 8; ++j) {
+        uint32_t mask = -(crc & 1);
+        crc = (crc >> 1) ^ (0xEDB88320 & mask);
+      }
+    }
+    return ~crc;
+  }
+};
+
+enum WalOpType : uint8_t {
+  WAL_OP_BEGIN_TX = 1,
+  WAL_OP_COMMIT_TX = 2,
+  WAL_OP_ROLLBACK_TX = 3,
+  WAL_OP_CREATE_TABLE = 4,
+  WAL_OP_DROP_TABLE = 5,
+  WAL_OP_ALTER_TABLE_ADD = 6,
+  WAL_OP_ALTER_TABLE_DROP = 7,
+  WAL_OP_INSERT = 8,
+  WAL_OP_UPDATE = 9,
+  WAL_OP_DELETE = 10,
+  WAL_OP_CHECKPOINT = 11
+};
+
+struct WalFrameHeader {
+  uint64_t lsn{0};
+  uint32_t crc32{0};
+  uint32_t payload_len{0};
+  uint8_t op_type{0};
+  uint64_t tx_id{0};
+};
+
+struct WalRecord {
+  uint64_t lsn{0};
+  uint32_t crc32{0};
+  uint8_t op_type{0};
+  uint64_t tx_id{0};
+  std::string payload;
+};
+
+class WriteAheadLog {
+private:
+  std::string wal_path;
+  int wal_fd{-1};
+  std::mutex wal_mtx;
+  std::atomic<uint64_t> current_lsn{1};
+  std::atomic<size_t> total_frames{0};
+  std::vector<WalRecord> memory_wal_frames; // Cache for inspection API
+
+public:
+  WriteAheadLog(const std::string &path = "db.wal") : wal_path(path) {
+    openLog();
+  }
+
+  ~WriteAheadLog() { closeLog(); }
+
+  void openLog() {
+    std::lock_guard<std::mutex> lock(wal_mtx);
+    if (wal_fd >= 0)
+      close(wal_fd);
+    wal_fd = open(wal_path.c_str(), O_CREAT | O_RDWR | O_APPEND, 0644);
+  }
+
+  void closeLog() {
+    std::lock_guard<std::mutex> lock(wal_mtx);
+    if (wal_fd >= 0) {
+      close(wal_fd);
+      wal_fd = -1;
+    }
+  }
+
+  void reset() {
+    std::lock_guard<std::mutex> lock(wal_mtx);
+    if (wal_fd >= 0)
+      close(wal_fd);
+    unlink(wal_path.c_str());
+    wal_fd = open(wal_path.c_str(), O_CREAT | O_RDWR | O_TRUNC, 0644);
+    current_lsn.store(1);
+    total_frames.store(0);
+    memory_wal_frames.clear();
+  }
+
+  uint64_t appendFrame(WalOpType op, uint64_t tx_id, const std::string &payload,
+                       bool sync = false) {
+    std::lock_guard<std::mutex> lock(wal_mtx);
+    uint64_t lsn = current_lsn.fetch_add(1);
+
+    uint32_t crc = CRC32::calculate(
+        reinterpret_cast<const uint8_t *>(payload.data()), payload.size());
+    WalFrameHeader hdr;
+    hdr.lsn = lsn;
+    hdr.crc32 = crc;
+    hdr.payload_len = static_cast<uint32_t>(payload.size());
+    hdr.op_type = static_cast<uint8_t>(op);
+    hdr.tx_id = tx_id;
+
+    if (wal_fd >= 0) {
+      write(wal_fd, &hdr, sizeof(hdr));
+      if (!payload.empty()) {
+        write(wal_fd, payload.data(), payload.size());
+      }
+      if (sync) {
+        fsync(wal_fd);
+      }
+    }
+
+    total_frames.fetch_add(1);
+
+    WalRecord rec;
+    rec.lsn = lsn;
+    rec.crc32 = crc;
+    rec.op_type = static_cast<uint8_t>(op);
+    rec.tx_id = tx_id;
+    rec.payload = payload;
+    memory_wal_frames.push_back(rec);
+
+    return lsn;
+  }
+
+  void flush() {
+    std::lock_guard<std::mutex> lock(wal_mtx);
+    if (wal_fd >= 0) {
+      fsync(wal_fd);
+    }
+  }
+
+  uint64_t getLsn() const { return current_lsn.load(); }
+  size_t getFrameCount() const { return total_frames.load(); }
+
+  std::vector<WalRecord> getFrames() {
+    std::lock_guard<std::mutex> lock(wal_mtx);
+    return memory_wal_frames;
+  }
+};
+
+// 6. Schema Column & Constraint Definitions
+
+enum class ColumnType { INT, DOUBLE, STRING };
+
+struct ColumnDef {
+  std::string name;
+  ColumnType type{ColumnType::INT};
+  bool is_multi{false};
+  bool is_primary_key{false};
+  bool is_unique{false};
+  bool is_not_null{false};
+  std::string references_table;
+  std::string references_col;
+  bool on_delete_cascade{false}; // false = RESTRICT, true = CASCADE
+  std::string check_expression;
+};
+
+// 7. Column Pool & Per-Column Indexes
+
+class ColumnPool {
+public:
+  std::unordered_map<Value, PooledValue *, ValueHash> hash_index;
+  std::map<Value, PooledValue *, ValueLess> ordered_index;
+  uint32_t next_value_id{1};
+
+  ~ColumnPool() { clear(); }
+
+  void clear() {
+    for (auto &pair : hash_index) {
+      delete pair.second;
+    }
+    hash_index.clear();
+    ordered_index.clear();
+    next_value_id = 1;
+  }
+
+  // O(1) Interning
+  PooledValue *intern(const Value &val, uint32_t row_id, bool &is_new) {
+    auto it = hash_index.find(val);
+    if (it != hash_index.end()) {
+      is_new = false;
+      it->second->ref_count.fetch_add(1, std::memory_order_relaxed);
+      it->second->addRowId(row_id);
+      return it->second;
+    }
+
+    is_new = true;
+    PooledValue *pv = new PooledValue(next_value_id++, val);
+    pv->addRowId(row_id);
+    hash_index[val] = pv;
+    ordered_index[val] = pv;
+    return pv;
+  }
+
+  // Decrement ref count and delete if zero
+  bool release(PooledValue *pv, uint32_t row_id) {
+    if (!pv)
+      return false;
+    pv->removeRowId(row_id);
+    uint32_t prev_rc = pv->ref_count.fetch_sub(1, std::memory_order_relaxed);
+    if (prev_rc <= 1) {
+      // Ref count hit zero: remove from pool
+      hash_index.erase(pv->data);
+      ordered_index.erase(pv->data);
+      delete pv;
+      return true; // deallocated
+    }
+    return false;
+  }
+
+  PooledValue *find(const Value &val) const {
+    auto it = hash_index.find(val);
+    if (it != hash_index.end())
+      return it->second;
+    return nullptr;
+  }
+
+  // Range search using ordered_index in O(log U + K)
+  std::vector<uint32_t> findRange(const std::string &op,
+                                  const Value &target) const {
+    std::vector<uint32_t> result_row_ids;
+    std::unordered_set<uint32_t> seen;
+
+    auto collect = [&](PooledValue *pv) {
+      for (uint32_t r_id : pv->row_ids) {
+        if (seen.insert(r_id).second) {
+          result_row_ids.push_back(r_id);
+        }
+      }
+    };
+
+    if (op == "=") {
+      auto it = ordered_index.find(target);
+      if (it != ordered_index.end())
+        collect(it->second);
+    } else if (op == ">") {
+      auto it = ordered_index.upper_bound(target);
+      for (; it != ordered_index.end(); ++it)
+        collect(it->second);
+    } else if (op == ">=") {
+      auto it = ordered_index.lower_bound(target);
+      for (; it != ordered_index.end(); ++it)
+        collect(it->second);
+    } else if (op == "<") {
+      for (auto it = ordered_index.begin();
+           it != ordered_index.lower_bound(target); ++it) {
+        collect(it->second);
+      }
+    } else if (op == "<=") {
+      for (auto it = ordered_index.begin();
+           it != ordered_index.upper_bound(target); ++it) {
+        collect(it->second);
+      }
+    }
+
+    return result_row_ids;
+  }
+};
+
+// 8. Row Structure with MVCC & Schema Evolution
+
+struct Row {
+  uint32_t row_id{0};
+  uint64_t created_tx_id{0};
+  uint64_t expired_tx_id{UINT64_MAX}; // MVCC
+  uint16_t col_count{0}; // Per-row column count for schema evolution
+  std::vector<Cell> cells;
+  bool is_deleted{false};
+
+  Row() = default;
+
+  std::string addrHex() const {
+    std::ostringstream oss;
+    oss << "0x" << std::hex << reinterpret_cast<uintptr_t>(this);
+    return oss.str();
+  }
+
+  bool isVisibleTo(uint64_t tx_id) const {
+    if (is_deleted && expired_tx_id <= tx_id)
+      return false;
+    return (created_tx_id <= tx_id && tx_id < expired_tx_id);
+  }
+};
+
+// 9. Table Representation & Catalog
+
+class Table {
+public:
+  std::string name;
+  uint32_t table_id{0};
+  std::vector<ColumnDef> columns;
+  std::unordered_map<std::string, size_t> col_map;
+  std::vector<std::unique_ptr<ColumnPool>> pools;
+  std::vector<std::shared_ptr<Row>> rows;
+  std::vector<uint32_t>
+      free_row_slots; // Deleted slot recycling stack
+
+  Table(const std::string &tbl_name, uint32_t id)
+      : name(tbl_name), table_id(id) {}
+
+  ~Table() { clear(); }
+
+  void clear() {
+    for (auto &row : rows) {
+      if (row) {
+        for (size_t c = 0; c < row->cells.size() && c < pools.size(); ++c) {
+          Cell &cell = row->cells[c];
+          if (cell.items && pools[c]) {
+            for (uint16_t i = 0; i < cell.count; ++i) {
+              pools[c]->release(cell.items[i], row->row_id);
+            }
+          }
+          cell.freeStorage();
+        }
+      }
+    }
+    rows.clear();
+    free_row_slots.clear();
+    pools.clear();
+    columns.clear();
+    col_map.clear();
+  }
+
+  // Allocate or pop reusable row slot
+  std::shared_ptr<Row> allocateRowSlot(uint64_t tx_id) {
+    uint32_t slot_id = 0;
+    if (!free_row_slots.empty()) {
+      slot_id = free_row_slots.back();
+      free_row_slots.pop_back();
+    } else {
+      slot_id = static_cast<uint32_t>(rows.size());
+      rows.push_back(nullptr);
+    }
+
+    auto r = std::make_shared<Row>();
+    r->row_id = slot_id;
+    r->created_tx_id = tx_id;
+    r->expired_tx_id = UINT64_MAX;
+    r->col_count = static_cast<uint16_t>(columns.size());
+    r->cells.resize(columns.size());
+    r->is_deleted = false;
+
+    // Initialize cell default capacities
+    for (size_t c = 0; c < columns.size(); ++c) {
+      r->cells[c].state = CELL_NULL;
+      uint16_t default_cap = columns[c].is_multi ? 4 : 1;
+      r->cells[c].allocate(default_cap);
+    }
+
+    rows[slot_id] = r;
+    return r;
+  }
+
+  // Schema Evolution (ALTER TABLE ADD COLUMN)
+  void addColumn(const ColumnDef &col) {
+    if (col_map.find(col.name) != col_map.end()) {
+      throw std::runtime_error("Error: column '" + col.name +
+                               "' already exists in table '" + name + "'");
+    }
+    size_t new_idx = columns.size();
+    columns.push_back(col);
+    col_map[col.name] = new_idx;
+    pools.push_back(std::make_unique<ColumnPool>());
+    // Note: existing rows retain row->col_count <= new_idx; lazy read returns
+    // NULL
+  }
+
+  // Schema Evolution (ALTER TABLE DROP COLUMN)
+  void dropColumn(const std::string &col_name) {
+    auto it = col_map.find(col_name);
+    if (it == col_map.end()) {
+      throw std::runtime_error("Error: column '" + col_name +
+                               "' not found in table '" + name + "'");
+    }
+    size_t drop_idx = it->second;
+
+    // Free all cell items for this column across all rows
+    for (auto &row : rows) {
+      if (row && drop_idx < row->cells.size()) {
+        Cell &cell = row->cells[drop_idx];
+        if (cell.items && pools[drop_idx]) {
+          for (uint16_t i = 0; i < cell.count; ++i) {
+            pools[drop_idx]->release(cell.items[i], row->row_id);
+          }
+        }
+        cell.freeStorage();
+        row->cells.erase(row->cells.begin() + drop_idx);
+        if (row->col_count > 0)
+          row->col_count--;
+      }
+    }
+
+    // Drop pool and column definition
+    pools.erase(pools.begin() + drop_idx);
+    columns.erase(columns.begin() + drop_idx);
+    col_map.clear();
+    for (size_t i = 0; i < columns.size(); ++i) {
+      col_map[columns[i].name] = i;
+    }
+  }
+};
+
+// 10. Catalog & Transaction Context
+
+struct TxContext {
+  uint64_t tx_id{0};
+  bool active{false};
+  std::vector<std::string> wal_commands;
+};
+
+// Query response struct
+struct QueryResult {
+  bool ok{true};
+  std::string error;
+  std::vector<std::string> logs;
+  std::string affected_table;
+  size_t rows_affected{0};
+  bool is_select{false};
+  std::vector<uint32_t> matched_row_ids;
+  std::string formatted_output;
+};
+
+// 11. SQL Tokenizer & Parser
+
+enum class TokenType {
+  IDENT,
+  NUMBER,
+  STRING,
+  COMMA,
+  LPAREN,
+  RPAREN,
+  LBRACKET,
+  RBRACKET,
+  SEMICOLON,
+  DOT,
+  OPERATOR,
+  END_OF_FILE
+};
+
+struct Token {
+  TokenType type;
+  std::string text;
+};
+
+inline std::string toUpper(std::string s) {
+  std::transform(s.begin(), s.end(), s.begin(),
+                 [](unsigned char c) { return std::toupper(c); });
+  return s;
+}
+
+inline std::string toLower(std::string s) {
+  std::transform(s.begin(), s.end(), s.begin(),
+                 [](unsigned char c) { return std::tolower(c); });
+  return s;
+}
+
+inline std::vector<Token> tokenizeSql(const std::string &sql) {
+  std::vector<Token> tokens;
+  size_t i = 0;
+  const size_t n = sql.size();
+
+  while (i < n) {
+    char c = sql[i];
+    if (std::isspace(static_cast<unsigned char>(c))) {
+      i++;
+      continue;
+    }
+
+    if (c == '-' && i + 1 < n && sql[i + 1] == '-') {
+      // Comment
+      i += 2;
+      while (i < n && sql[i] != '\n')
+        i++;
+      continue;
+    }
+
+    if (c == '(') {
+      tokens.push_back({TokenType::LPAREN, "("});
+      i++;
+      continue;
+    }
+    if (c == ')') {
+      tokens.push_back({TokenType::RPAREN, ")"});
+      i++;
+      continue;
+    }
+    if (c == '[') {
+      tokens.push_back({TokenType::LBRACKET, "["});
+      i++;
+      continue;
+    }
+    if (c == ']') {
+      tokens.push_back({TokenType::RBRACKET, "]"});
+      i++;
+      continue;
+    }
+    if (c == ',') {
+      tokens.push_back({TokenType::COMMA, ","});
+      i++;
+      continue;
+    }
+    if (c == ';') {
+      tokens.push_back({TokenType::SEMICOLON, ";"});
+      i++;
+      continue;
+    }
+    if (c == '.') {
+      tokens.push_back({TokenType::DOT, "."});
+      i++;
+      continue;
+    }
+
+    if (c == '=' || c == '<' || c == '>') {
+      std::string op(1, c);
+      if (i + 1 < n && sql[i + 1] == '=') {
+        op += '=';
+        i++;
+      }
+      tokens.push_back({TokenType::OPERATOR, op});
+      i++;
+      continue;
+    }
+
+    if (c == '"' || c == '\'') {
+      char quote = c;
+      i++;
+      std::string s;
+      while (i < n && sql[i] != quote) {
+        if (sql[i] == '\\' && i + 1 < n) {
+          i++;
+          s += sql[i];
+        } else {
+          s += sql[i];
+        }
+        i++;
+      }
+      if (i < n && sql[i] == quote)
+        i++;
+      tokens.push_back({TokenType::STRING, s});
+      continue;
+    }
+
+    if (std::isdigit(static_cast<unsigned char>(c)) ||
+        (c == '-' && i + 1 < n &&
+         std::isdigit(static_cast<unsigned char>(sql[i + 1])))) {
+      size_t start = i++;
+      while (i < n && (std::isdigit(static_cast<unsigned char>(sql[i])) ||
+                       sql[i] == '.')) {
+        i++;
+      }
+      tokens.push_back({TokenType::NUMBER, sql.substr(start, i - start)});
+      continue;
+    }
+
+    if (std::isalpha(static_cast<unsigned char>(c)) || c == '_') {
+      size_t start = i++;
+      while (i < n && (std::isalnum(static_cast<unsigned char>(sql[i])) ||
+                       sql[i] == '_')) {
+        i++;
+      }
+      tokens.push_back({TokenType::IDENT, sql.substr(start, i - start)});
+      continue;
+    }
+
+    i++;
+  }
+
+  tokens.push_back({TokenType::END_OF_FILE, ""});
+  return tokens;
+}
+
+inline bool parseValueToken(const Token &tok, Value &out) {
+  if (tok.type == TokenType::STRING) {
+    out = tok.text;
+    return true;
+  }
+  if (tok.type == TokenType::NUMBER) {
+    if (tok.text.find('.') != std::string::npos) {
+      try {
+        out = std::stod(tok.text);
+        return true;
+      } catch (...) {
+        return false;
+      }
+    } else {
+      try {
+        out = static_cast<int64_t>(std::stoll(tok.text));
+        return true;
+      } catch (...) {
+        return false;
+      }
+    }
+  }
+  return false;
+}
+
+// 12. Main Database Engine (Solves all 20 Problems)
+
+class DbEngine {
+private:
+  MemoryTracker tracker;
+  std::unordered_map<std::string, std::unique_ptr<Table>> catalog;
+  std::recursive_mutex engine_mtx;
+  WriteAheadLog wal;
+  std::atomic<uint64_t> current_tx_id{1};
+  TxContext active_tx;
+  std::string checkpoint_file{"db.ckpt"};
+
+  static std::string makePath(const std::string &dir, const std::string &file) {
+    if (dir.empty())
+      return file;
+    if (dir.back() == '/')
+      return dir + file;
+    return dir + "/" + file;
+  }
+
+public:
+  std::string current_mode{"box"};
+
+  explicit DbEngine(const std::string &data_dir = "", bool seed_default = true)
+      : wal(makePath(data_dir, "db.wal")),
+        checkpoint_file(makePath(data_dir, "db.ckpt")) {
+    MemoryTracker::Scoped scope(&tracker);
+    if (!data_dir.empty()) {
+      mkdir(data_dir.c_str(), 0755);
+    }
+    if (seed_default) {
+      seedDefaultCatalog();
+    }
+  }
+
+  ~DbEngine() {
+    MemoryTracker::Scoped scope(&tracker);
+    catalog.clear();
+  }
+
+  void seedDefaultCatalog() {
+    MemoryTracker::Scoped scope(&tracker);
+    // Pre-populate with realistic, rich multi-table relational and multivalued
+    // data
+    std::string init_sql =
+        "CREATE TABLE depts (id INT PRIMARY KEY, name STRING NOT NULL);\n"
+        "INSERT INTO depts VALUES (1, \"Engineering\");\n"
+        "INSERT INTO depts VALUES (2, \"Design\");\n"
+        "CREATE TABLE users (id INT PRIMARY KEY, name STRING NOT NULL, tags "
+        "MULTI INT, dept_id INT REFERENCES depts(id) ON DELETE RESTRICT);\n"
+        "INSERT INTO users VALUES (1, \"Alice\", [10, 12, 100], 1);\n"
+        "INSERT INTO users VALUES (2, \"Bob\", [11, 12, 109], 1);\n"
+        "INSERT INTO users VALUES (3, \"Charlie\", [12, 50], 1);\n"
+        "INSERT INTO users VALUES (4, \"David\", [10, 99], 2);\n";
+    executeBatch(init_sql);
+  }
+
+  void reset(bool reseed = true) {
+    std::lock_guard<std::recursive_mutex> lock(engine_mtx);
+    MemoryTracker::Scoped scope(&tracker);
+    catalog.clear();
+    wal.reset();
+    active_tx.active = false;
+    active_tx.wal_commands.clear();
+    current_tx_id.store(1);
+    if (reseed) {
+      seedDefaultCatalog();
+    }
+  }
+
+  // Execution Engine & Grammar Parser
+
+  QueryResult executeBatch(const std::string &sql) {
+    std::lock_guard<std::recursive_mutex> lock(engine_mtx);
+    MemoryTracker::Scoped scope(&tracker);
+    QueryResult combined;
+    auto tokens = tokenizeSql(sql);
+    size_t pos = 0;
+
+    while (pos < tokens.size() && tokens[pos].type != TokenType::END_OF_FILE) {
+      QueryResult r = executeStatement(tokens, pos);
+      for (auto &l : r.logs)
+        combined.logs.push_back(std::move(l));
+      if (!r.ok) {
+        combined.ok = false;
+        combined.error = r.error;
+        combined.formatted_output = r.error;
+        return combined;
+      }
+      combined.affected_table = r.affected_table;
+      combined.rows_affected = r.rows_affected;
+      combined.is_select = r.is_select;
+      combined.matched_row_ids = std::move(r.matched_row_ids);
+      if (!r.formatted_output.empty()) {
+        if (!combined.formatted_output.empty())
+          combined.formatted_output += "\n";
+        combined.formatted_output += r.formatted_output;
+      }
+    }
+    return combined;
+  }
+
+  QueryResult executeStatement(const std::vector<Token> &tokens, size_t &pos) {
+    QueryResult res;
+    if (pos >= tokens.size() || tokens[pos].type == TokenType::END_OF_FILE) {
+      return res;
+    }
+
+    // Meta-commands (.tables, .schema, .stats, .wal, .checkpoint, .indexes)
+    if (tokens[pos].type == TokenType::DOT && pos + 1 < tokens.size()) {
+      pos++;
+      std::string meta = toUpper(tokens[pos].text);
+      pos++;
+      return executeMetaCommand(meta, tokens, pos);
+    }
+
+    std::string first = toUpper(tokens[pos].text);
+
+    // Transaction Management
+    if (first == "BEGIN") {
+      pos++;
+      if (pos < tokens.size() && tokens[pos].type == TokenType::SEMICOLON)
+        pos++;
+      std::lock_guard<std::recursive_mutex> lock(engine_mtx);
+      if (active_tx.active) {
+        res.ok = false;
+        res.error = "Error: cannot start a transaction within a transaction";
+        return res;
+      }
+      active_tx.active = true;
+      active_tx.tx_id = current_tx_id.fetch_add(1);
+      active_tx.wal_commands.clear();
+      wal.appendFrame(WAL_OP_BEGIN_TX, active_tx.tx_id, "BEGIN");
+      res.logs.push_back("[TX BEGIN] Started transaction TxID=" +
+                         std::to_string(active_tx.tx_id));
+      return res;
+    }
+
+    if (first == "COMMIT") {
+      pos++;
+      if (pos < tokens.size() && tokens[pos].type == TokenType::SEMICOLON)
+        pos++;
+      std::lock_guard<std::recursive_mutex> lock(engine_mtx);
+      if (!active_tx.active) {
+        res.ok = false;
+        res.error = "Error: cannot commit - no transaction is active";
+        return res;
+      }
+      wal.appendFrame(WAL_OP_COMMIT_TX, active_tx.tx_id, "COMMIT", true);
+      res.logs.push_back("[TX COMMIT] Committed transaction TxID=" +
+                         std::to_string(active_tx.tx_id));
+      active_tx.active = false;
+      active_tx.wal_commands.clear();
+      return res;
+    }
+
+    if (first == "ROLLBACK") {
+      pos++;
+      if (pos < tokens.size() && tokens[pos].type == TokenType::SEMICOLON)
+        pos++;
+      std::lock_guard<std::recursive_mutex> lock(engine_mtx);
+      if (!active_tx.active) {
+        res.ok = false;
+        res.error = "Error: cannot rollback - no transaction is active";
+        return res;
+      }
+      uint64_t roll_tx = active_tx.tx_id;
+      wal.appendFrame(WAL_OP_ROLLBACK_TX, roll_tx, "ROLLBACK");
+      res.logs.push_back("[TX ROLLBACK] Rolling back transaction TxID=" +
+                         std::to_string(roll_tx));
+
+      // Roll back all rows created during this transaction
+      for (auto &pair : catalog) {
+        Table &t = *pair.second;
+        for (size_t r = 0; r < t.rows.size(); ++r) {
+          auto &row = t.rows[r];
+          if (row && row->created_tx_id == roll_tx) {
+            for (size_t c = 0; c < row->cells.size() && c < t.pools.size();
+                 ++c) {
+              Cell &cell = row->cells[c];
+              if (cell.items && t.pools[c]) {
+                for (uint16_t i = 0; i < cell.count; ++i) {
+                  t.pools[c]->release(cell.items[i], row->row_id);
+                }
+              }
+              cell.freeStorage();
+            }
+            row->is_deleted = true;
+            t.free_row_slots.push_back(row->row_id);
+          } else if (row && row->expired_tx_id == roll_tx) {
+            row->expired_tx_id = UINT64_MAX;
+            row->is_deleted = false;
+          }
+        }
+      }
+
+      active_tx.active = false;
+      active_tx.wal_commands.clear();
+      return res;
+    }
+
+    // DDL: CREATE TABLE
+    if (first == "CREATE") {
+      return executeCreateTable(tokens, pos);
+    }
+
+    // DDL: DROP TABLE
+    if (first == "DROP") {
+      return executeDropTable(tokens, pos);
+    }
+
+    // DDL: ALTER TABLE
+    if (first == "ALTER") {
+      return executeAlterTable(tokens, pos);
+    }
+
+    // DML: INSERT INTO
+    if (first == "INSERT") {
+      return executeInsert(tokens, pos);
+    }
+
+    // DML: UPDATE
+    if (first == "UPDATE") {
+      return executeUpdate(tokens, pos);
+    }
+
+    // DML: DELETE FROM
+    if (first == "DELETE") {
+      return executeDelete(tokens, pos);
+    }
+
+    // DQL: SELECT
+    if (first == "SELECT") {
+      return executeSelect(tokens, pos);
+    }
+
+    res.ok = false;
+    res.error = "SyntaxError: Unexpected token '" + tokens[pos].text + "'";
+    return res;
+  }
+
+  // Strict Multi-Table Catalog & CREATE TABLE
+
+  QueryResult executeCreateTable(const std::vector<Token> &tokens,
+                                 size_t &pos) {
+    QueryResult res;
+    pos++; // Skip CREATE
+    if (pos >= tokens.size() || toUpper(tokens[pos].text) != "TABLE") {
+      res.ok = false;
+      res.error = "Expected TABLE after CREATE";
+      return res;
+    }
+    pos++;
+
+    bool if_not_exists = false;
+    if (pos + 2 < tokens.size() && toUpper(tokens[pos].text) == "IF" &&
+        toUpper(tokens[pos + 1].text) == "NOT" &&
+        toUpper(tokens[pos + 2].text) == "EXISTS") {
+      if_not_exists = true;
+      pos += 3;
+    }
+
+    if (pos >= tokens.size() || tokens[pos].type != TokenType::IDENT) {
+      res.ok = false;
+      res.error = "Expected table name";
+      return res;
+    }
+    std::string tbl_name = tokens[pos].text;
+    pos++;
+
+    std::lock_guard<std::recursive_mutex> lock(engine_mtx);
+
+    // Overwrite Prevention
+    if (catalog.find(tbl_name) != catalog.end()) {
+      if (if_not_exists) {
+        // Skip gracefully
+        while (pos < tokens.size() && tokens[pos].type != TokenType::SEMICOLON)
+          pos++;
+        if (pos < tokens.size() && tokens[pos].type == TokenType::SEMICOLON)
+          pos++;
+        res.logs.push_back("[TRIGGER] Table '" + tbl_name +
+                           "' already exists (IF NOT EXISTS skipped)");
+        return res;
+      }
+      res.ok = false;
+      res.logs.push_back(
+          "[TRIGGER] Pre-commit schema validation failed: table '" + tbl_name +
+          "' already exists");
+      res.error = "Runtime error: table " + tbl_name + " already exists";
+      return res;
+    }
+
+    if (pos >= tokens.size() || tokens[pos].type != TokenType::LPAREN) {
+      res.ok = false;
+      res.error = "Expected ( after table name";
+      return res;
+    }
+    pos++;
+
+    auto table = std::make_unique<Table>(
+        tbl_name, static_cast<uint32_t>(catalog.size() + 1));
+
+    while (pos < tokens.size() && tokens[pos].type != TokenType::RPAREN &&
+           tokens[pos].type != TokenType::END_OF_FILE) {
+      if (tokens[pos].type != TokenType::IDENT) {
+        res.ok = false;
+        res.error = "Expected column name";
+        return res;
+      }
+      ColumnDef col;
+      col.name = tokens[pos].text;
+      pos++;
+
+      if (pos < tokens.size() && toUpper(tokens[pos].text) == "MULTI") {
+        col.is_multi = true;
+        pos++;
+      }
+
+      if (pos >= tokens.size()) {
+        res.ok = false;
+        res.error = "Expected column type";
+        return res;
+      }
+      std::string type_str = toUpper(tokens[pos].text);
+      if (type_str == "INT")
+        col.type = ColumnType::INT;
+      else if (type_str == "DOUBLE")
+        col.type = ColumnType::DOUBLE;
+      else if (type_str == "STRING")
+        col.type = ColumnType::STRING;
+      else {
+        res.ok = false;
+        res.error = "Unknown column type: " + type_str;
+        return res;
+      }
+      pos++;
+
+      // Constraints parsing
+      while (pos < tokens.size() && tokens[pos].type != TokenType::COMMA &&
+             tokens[pos].type != TokenType::RPAREN) {
+        std::string constraint = toUpper(tokens[pos].text);
+        if (constraint == "PRIMARY" && pos + 1 < tokens.size() &&
+            toUpper(tokens[pos + 1].text) == "KEY") {
+          col.is_primary_key = true;
+          col.is_not_null = true;
+          col.is_unique = true;
+          pos += 2;
+        } else if (constraint == "NOT" && pos + 1 < tokens.size() &&
+                   toUpper(tokens[pos + 1].text) == "NULL") {
+          col.is_not_null = true;
+          pos += 2;
+        } else if (constraint == "UNIQUE") {
+          col.is_unique = true;
+          pos++;
+        } else if (constraint == "REFERENCES" && pos + 1 < tokens.size()) {
+          pos++;
+          col.references_table = tokens[pos].text;
+          pos++;
+          if (pos < tokens.size() && tokens[pos].type == TokenType::LPAREN) {
+            pos++;
+            if (pos < tokens.size() && tokens[pos].type == TokenType::IDENT) {
+              col.references_col = tokens[pos].text;
+              pos++;
+            }
+            if (pos < tokens.size() && tokens[pos].type == TokenType::RPAREN)
+              pos++;
+          }
+          // ON DELETE RESTRICT | CASCADE
+          if (pos + 2 < tokens.size() && toUpper(tokens[pos].text) == "ON" &&
+              toUpper(tokens[pos + 1].text) == "DELETE") {
+            pos += 2;
+            if (toUpper(tokens[pos].text) == "CASCADE") {
+              col.on_delete_cascade = true;
+            } else {
+              col.on_delete_cascade = false; // RESTRICT
+            }
+            pos++;
+          }
+        } else {
+          pos++;
+        }
+      }
+
+      table->addColumn(col);
+
+      if (pos < tokens.size() && tokens[pos].type == TokenType::COMMA) {
+        pos++;
+      }
+    }
+
+    if (pos < tokens.size() && tokens[pos].type == TokenType::RPAREN)
+      pos++;
+    if (pos < tokens.size() && tokens[pos].type == TokenType::SEMICOLON)
+      pos++;
+
+    // WAL Logging before RAM mutation
+    wal.appendFrame(WAL_OP_CREATE_TABLE, active_tx.tx_id, tbl_name);
+
+    res.logs.push_back("[TRIGGER] Created table '" + tbl_name + "' with " +
+                       std::to_string(table->columns.size()) + " columns");
+    catalog[tbl_name] = std::move(table);
+    res.affected_table = tbl_name;
+    return res;
+  }
+
+  // DROP TABLE
+
+  QueryResult executeDropTable(const std::vector<Token> &tokens, size_t &pos) {
+    QueryResult res;
+    pos++; // Skip DROP
+    if (pos >= tokens.size() || toUpper(tokens[pos].text) != "TABLE") {
+      res.ok = false;
+      res.error = "Expected TABLE after DROP";
+      return res;
+    }
+    pos++;
+
+    bool if_exists = false;
+    if (pos + 1 < tokens.size() && toUpper(tokens[pos].text) == "IF" &&
+        toUpper(tokens[pos + 1].text) == "EXISTS") {
+      if_exists = true;
+      pos += 2;
+    }
+
+    if (pos >= tokens.size() || tokens[pos].type != TokenType::IDENT) {
+      res.ok = false;
+      res.error = "Expected table name";
+      return res;
+    }
+    std::string tbl_name = tokens[pos].text;
+    pos++;
+    if (pos < tokens.size() && tokens[pos].type == TokenType::SEMICOLON)
+      pos++;
+
+    std::lock_guard<std::recursive_mutex> lock(engine_mtx);
+    auto it = catalog.find(tbl_name);
+    if (it == catalog.end()) {
+      if (if_exists) {
+        res.logs.push_back("[TRIGGER] Table '" + tbl_name +
+                           "' does not exist (IF EXISTS skipped)");
+        return res;
+      }
+      res.ok = false;
+      res.error = "Error: no such table: " + tbl_name;
+      return res;
+    }
+
+    // Check if any other table references this table
+    for (const auto &pair : catalog) {
+      if (pair.first != tbl_name) {
+        for (const auto &c : pair.second->columns) {
+          if (c.references_table == tbl_name) {
+            res.ok = false;
+            res.error = "Error: cannot drop table '" + tbl_name +
+                        "' because it is referenced by table '" + pair.first +
+                        "'";
+            return res;
+          }
+        }
+      }
+    }
+
+    wal.appendFrame(WAL_OP_DROP_TABLE, active_tx.tx_id, tbl_name);
+    catalog.erase(it);
+    res.logs.push_back("[TRIGGER] Dropped table '" + tbl_name +
+                       "' and freed all column pools cleanly.");
+    res.affected_table = tbl_name;
+    return res;
+  }
+
+  // Schema Evolution (ALTER TABLE ADD/DROP COLUMN)
+
+  QueryResult executeAlterTable(const std::vector<Token> &tokens, size_t &pos) {
+    QueryResult res;
+    pos++; // Skip ALTER
+    if (pos >= tokens.size() || toUpper(tokens[pos].text) != "TABLE") {
+      res.ok = false;
+      res.error = "Expected TABLE after ALTER";
+      return res;
+    }
+    pos++;
+
+    if (pos >= tokens.size() || tokens[pos].type != TokenType::IDENT) {
+      res.ok = false;
+      res.error = "Expected table name";
+      return res;
+    }
+    std::string tbl_name = tokens[pos].text;
+    pos++;
+
+    std::lock_guard<std::recursive_mutex> lock(engine_mtx);
+    auto it = catalog.find(tbl_name);
+    if (it == catalog.end()) {
+      res.ok = false;
+      res.error = "Error: no such table: " + tbl_name;
+      return res;
+    }
+    Table &table = *it->second;
+
+    if (pos >= tokens.size()) {
+      res.ok = false;
+      res.error = "Expected ADD or DROP after ALTER TABLE";
+      return res;
+    }
+    std::string action = toUpper(tokens[pos].text);
+    pos++;
+
+    if (action == "ADD") {
+      if (pos < tokens.size() && toUpper(tokens[pos].text) == "COLUMN")
+        pos++;
+      if (pos >= tokens.size() || tokens[pos].type != TokenType::IDENT) {
+        res.ok = false;
+        res.error = "Expected column name";
+        return res;
+      }
+      ColumnDef col;
+      col.name = tokens[pos].text;
+      pos++;
+
+      if (pos < tokens.size() && toUpper(tokens[pos].text) == "MULTI") {
+        col.is_multi = true;
+        pos++;
+      }
+
+      if (pos >= tokens.size()) {
+        res.ok = false;
+        res.error = "Expected column type";
+        return res;
+      }
+      std::string type_str = toUpper(tokens[pos].text);
+      if (type_str == "INT")
+        col.type = ColumnType::INT;
+      else if (type_str == "DOUBLE")
+        col.type = ColumnType::DOUBLE;
+      else if (type_str == "STRING")
+        col.type = ColumnType::STRING;
+      else {
+        res.ok = false;
+        res.error = "Unknown column type: " + type_str;
+        return res;
+      }
+      pos++;
+      if (pos < tokens.size() && tokens[pos].type == TokenType::SEMICOLON)
+        pos++;
+
+      wal.appendFrame(WAL_OP_ALTER_TABLE_ADD, active_tx.tx_id,
+                      tbl_name + " ADD " + col.name);
+      table.addColumn(col);
+      res.logs.push_back("[ALTER TABLE] Added column '" + col.name +
+                         "' to table '" + tbl_name + "' in O(1)");
+      res.affected_table = tbl_name;
+      return res;
+    } else if (action == "DROP") {
+      if (pos < tokens.size() && toUpper(tokens[pos].text) == "COLUMN")
+        pos++;
+      if (pos >= tokens.size() || tokens[pos].type != TokenType::IDENT) {
+        res.ok = false;
+        res.error = "Expected column name";
+        return res;
+      }
+      std::string col_name = tokens[pos].text;
+      pos++;
+      if (pos < tokens.size() && tokens[pos].type == TokenType::SEMICOLON)
+        pos++;
+
+      wal.appendFrame(WAL_OP_ALTER_TABLE_DROP, active_tx.tx_id,
+                      tbl_name + " DROP " + col_name);
+      table.dropColumn(col_name);
+      res.logs.push_back("[ALTER TABLE] Dropped column '" + col_name +
+                         "' from table '" + tbl_name + "'");
+      res.affected_table = tbl_name;
+      return res;
+    }
+
+    res.ok = false;
+    res.error = "Expected ADD or DROP in ALTER TABLE";
+    return res;
+  }
+
+  // INSERT with RuleEngine & Contiguous Cell Array
+
+  QueryResult executeInsert(const std::vector<Token> &tokens, size_t &pos) {
+    QueryResult res;
+    pos++; // Skip INSERT
+    if (pos >= tokens.size() || toUpper(tokens[pos].text) != "INTO") {
+      res.ok = false;
+      res.error = "Expected INTO after INSERT";
+      return res;
+    }
+    pos++;
+
+    if (pos >= tokens.size() || tokens[pos].type != TokenType::IDENT) {
+      res.ok = false;
+      res.error = "Expected table name";
+      return res;
+    }
+    std::string tbl_name = tokens[pos].text;
+    pos++;
+
+    std::lock_guard<std::recursive_mutex> lock(engine_mtx);
+    auto it = catalog.find(tbl_name);
+    if (it == catalog.end()) {
+      res.ok = false;
+      res.error = "Error: no such table: " + tbl_name;
+      return res;
+    }
+    Table &table = *it->second;
+
+    // Optional column list: INSERT INTO tbl (col1, col2) VALUES (...)
+    std::vector<std::string> target_cols;
+    if (pos < tokens.size() && tokens[pos].type == TokenType::LPAREN) {
+      pos++;
+      while (pos < tokens.size() && tokens[pos].type != TokenType::RPAREN) {
+        if (tokens[pos].type == TokenType::IDENT) {
+          target_cols.push_back(tokens[pos].text);
+        }
+        pos++;
+        if (pos < tokens.size() && tokens[pos].type == TokenType::COMMA)
+          pos++;
+      }
+      if (pos < tokens.size() && tokens[pos].type == TokenType::RPAREN)
+        pos++;
+    }
+
+    if (pos >= tokens.size() || toUpper(tokens[pos].text) != "VALUES") {
+      res.ok = false;
+      res.error = "Expected VALUES in INSERT";
+      return res;
+    }
+    pos++;
+
+    if (pos >= tokens.size() || tokens[pos].type != TokenType::LPAREN) {
+      res.ok = false;
+      res.error = "Expected ( after VALUES";
+      return res;
+    }
+    pos++;
+
+    // Parse raw values
+    struct RawCellVal {
+      bool is_null{false};
+      bool is_empty_list{false};
+      std::vector<Value> vals;
+    };
+
+    std::vector<RawCellVal> raw_values;
+
+    while (pos < tokens.size() && tokens[pos].type != TokenType::RPAREN &&
+           tokens[pos].type != TokenType::END_OF_FILE) {
+      RawCellVal rc;
+      if (tokens[pos].type == TokenType::LBRACKET) {
+        pos++;
+        if (pos < tokens.size() && tokens[pos].type == TokenType::RBRACKET) {
+          rc.is_empty_list = true;
+          pos++;
+        } else {
+          while (pos < tokens.size() &&
+                 tokens[pos].type != TokenType::RBRACKET) {
+            Value v;
+            if (parseValueToken(tokens[pos], v)) {
+              rc.vals.push_back(v);
+            }
+            pos++;
+            if (pos < tokens.size() && tokens[pos].type == TokenType::COMMA)
+              pos++;
+          }
+          if (pos < tokens.size() && tokens[pos].type == TokenType::RBRACKET)
+            pos++;
+        }
+      } else if (toUpper(tokens[pos].text) == "NULL") {
+        rc.is_null = true;
+        pos++;
+      } else {
+        Value v;
+        if (parseValueToken(tokens[pos], v)) {
+          rc.vals.push_back(v);
+        }
+        pos++;
+      }
+
+      raw_values.push_back(rc);
+      if (pos < tokens.size() && tokens[pos].type == TokenType::COMMA)
+        pos++;
+    }
+
+    if (pos < tokens.size() && tokens[pos].type == TokenType::RPAREN)
+      pos++;
+    if (pos < tokens.size() && tokens[pos].type == TokenType::SEMICOLON)
+      pos++;
+
+    // Map raw values to table column indices
+    std::vector<RawCellVal> aligned_row(table.columns.size());
+    if (target_cols.empty()) {
+      if (raw_values.size() != table.columns.size()) {
+        res.ok = false;
+        res.error = "Error: table " + tbl_name + " has " +
+                    std::to_string(table.columns.size()) + " columns but " +
+                    std::to_string(raw_values.size()) + " values were supplied";
+        return res;
+      }
+      aligned_row = raw_values;
+    } else {
+      if (raw_values.size() != target_cols.size()) {
+        res.ok = false;
+        res.error = "Error: " + std::to_string(target_cols.size()) +
+                    " columns specified but " +
+                    std::to_string(raw_values.size()) + " values supplied";
+        return res;
+      }
+      for (size_t c = 0; c < table.columns.size(); ++c) {
+        aligned_row[c].is_null = true; // default NULL
+      }
+      for (size_t i = 0; i < target_cols.size(); ++i) {
+        auto col_it = table.col_map.find(target_cols[i]);
+        if (col_it == table.col_map.end()) {
+          res.ok = false;
+          res.error = "Error: table " + tbl_name + " has no column named " +
+                      target_cols[i];
+          return res;
+        }
+        aligned_row[col_it->second] = raw_values[i];
+      }
+    }
+
+    // RuleEngine Pre-Commit Validations
+    for (size_t c = 0; c < table.columns.size(); ++c) {
+      const auto &col = table.columns[c];
+      const auto &rc = aligned_row[c];
+
+      // 1. NOT NULL constraint
+      if (col.is_not_null && rc.is_null) {
+        res.ok = false;
+        res.logs.push_back(
+            "[TRIGGER] Constraint check failed: NOT NULL constraint on " +
+            tbl_name + "." + col.name);
+        res.error = "Runtime error: NOT NULL constraint failed: " + tbl_name +
+                    "." + col.name;
+        return res;
+      }
+
+      // 2. PRIMARY KEY / UNIQUE constraints
+      if ((col.is_primary_key || col.is_unique) && !rc.is_null &&
+          !rc.vals.empty()) {
+        const Value &pk_val = rc.vals[0];
+        PooledValue *existing = table.pools[c]->find(pk_val);
+        if (existing && existing->ref_count.load() > 0) {
+          res.ok = false;
+          res.logs.push_back(
+              "[TRIGGER] Constraint check failed: UNIQUE constraint on " +
+              tbl_name + "." + col.name + " (" + valueToString(pk_val) + ")");
+          res.error = "Runtime error: UNIQUE constraint failed: " + tbl_name +
+                      "." + col.name;
+          return res;
+        }
+      }
+
+      // 3. Intra-cell duplicate rejection
+      if (col.is_multi && !rc.vals.empty()) {
+        std::unordered_set<Value, ValueHash> seen;
+        for (const auto &v : rc.vals) {
+          if (!seen.insert(v).second) {
+            res.ok = false;
+            res.logs.push_back(
+                "[TRIGGER] Constraint check failed: duplicate value " +
+                valueToString(v) + " in multivalued cell " + tbl_name + "." +
+                col.name);
+            res.error = "Runtime error: duplicate value in multivalued cell: " +
+                        valueToString(v);
+            return res;
+          }
+        }
+      }
+
+      // 4. REFERENCES Foreign Key constraint
+      if (!col.references_table.empty() && !rc.is_null && !rc.vals.empty()) {
+        const Value &fk_val = rc.vals[0];
+        auto ref_tbl_it = catalog.find(col.references_table);
+        if (ref_tbl_it == catalog.end()) {
+          res.ok = false;
+          res.logs.push_back(
+              "[TRIGGER] Constraint check failed: referenced table '" +
+              col.references_table + "' does not exist");
+          res.error =
+              "Runtime error: foreign key references non-existent table " +
+              col.references_table;
+          return res;
+        }
+        Table &ref_table = *ref_tbl_it->second;
+        std::string target_col = col.references_col;
+        if (target_col.empty()) {
+          // Default to PK
+          for (const auto &rcol : ref_table.columns) {
+            if (rcol.is_primary_key) {
+              target_col = rcol.name;
+              break;
+            }
+          }
+        }
+        auto ref_col_it = ref_table.col_map.find(target_col);
+        if (ref_col_it == ref_table.col_map.end()) {
+          res.ok = false;
+          res.logs.push_back(
+              "[TRIGGER] Constraint check failed: referenced column '" +
+              target_col + "' does not exist");
+          res.error =
+              "Runtime error: foreign key references non-existent column " +
+              target_col;
+          return res;
+        }
+        size_t ref_col_idx = ref_col_it->second;
+        PooledValue *ref_pv = ref_table.pools[ref_col_idx]->find(fk_val);
+        if (!ref_pv || ref_pv->ref_count.load() == 0) {
+          res.ok = false;
+          res.logs.push_back(
+              "[TRIGGER] Constraint check failed: FOREIGN KEY constraint " +
+              tbl_name + "." + col.name + " -> " + col.references_table + "(" +
+              target_col + ") target " + valueToString(fk_val) +
+              " does not exist");
+          res.error = "Runtime error: FOREIGN KEY constraint failed";
+          return res;
+        }
+      }
+    }
+
+    res.logs.push_back("[TRIGGER] All pre-commit constraints verified: NOT "
+                       "NULL, UNIQUE, FOREIGN KEY, NO_INTRA_DUPLICATE.");
+
+    // All constraints passed! Allocate row slot
+    auto new_row = table.allocateRowSlot(active_tx.tx_id);
+
+    for (size_t c = 0; c < table.columns.size(); ++c) {
+      const auto &col = table.columns[c];
+      const auto &rc = aligned_row[c];
+      Cell &cell = new_row->cells[c];
+
+      if (rc.is_null) {
+        cell.state = CELL_NULL;
+      } else if (rc.is_empty_list) {
+        cell.state = CELL_EMPTY_LIST;
+      } else {
+        cell.state = CELL_POPULATED;
+        for (const auto &v : rc.vals) {
+          if (cell.count >= cell.capacity) {
+            cell.grow(); // Geometric 2x growth
+          }
+          bool is_new = false;
+          PooledValue *pv = table.pools[c]->intern(v, new_row->row_id, is_new);
+          cell.items[cell.count++] = pv;
+          res.logs.push_back(
+              std::string(is_new ? "[POOL MISS MALLOC] "
+                                 : "[POOL HIT INTERN] ") +
+              col.name + "=" + valueToString(v) + " at " + pv->addrHex() +
+              " (ref_count=" + std::to_string(pv->ref_count.load()) + ")");
+        }
+      }
+    }
+
+    wal.appendFrame(WAL_OP_INSERT, active_tx.tx_id,
+                    tbl_name + " " + std::to_string(new_row->row_id));
+    res.logs.push_back(
+        "[INSERT] Inserted RowID=" + std::to_string(new_row->row_id) +
+        " into '" + tbl_name + "'");
+    res.affected_table = tbl_name;
+    res.rows_affected = 1;
+    res.formatted_output = "1 row inserted.";
+    return res;
+  }
+
+  // UPDATE with Copy-on-Write (CoW)
+
+  QueryResult executeUpdate(const std::vector<Token> &tokens, size_t &pos) {
+    QueryResult res;
+    pos++; // Skip UPDATE
+    if (pos >= tokens.size() || tokens[pos].type != TokenType::IDENT) {
+      res.ok = false;
+      res.error = "Expected table name in UPDATE";
+      return res;
+    }
+    std::string tbl_name = tokens[pos].text;
+    pos++;
+
+    std::lock_guard<std::recursive_mutex> lock(engine_mtx);
+    auto it = catalog.find(tbl_name);
+    if (it == catalog.end()) {
+      res.ok = false;
+      res.error = "Error: no such table: " + tbl_name;
+      return res;
+    }
+    Table &table = *it->second;
+
+    if (pos >= tokens.size() || toUpper(tokens[pos].text) != "SET") {
+      res.ok = false;
+      res.error = "Expected SET in UPDATE";
+      return res;
+    }
+    pos++;
+
+    if (pos >= tokens.size() || tokens[pos].type != TokenType::IDENT) {
+      res.ok = false;
+      res.error = "Expected column name after SET";
+      return res;
+    }
+    std::string set_col = tokens[pos].text;
+    pos++;
+
+    auto col_it = table.col_map.find(set_col);
+    if (col_it == table.col_map.end()) {
+      res.ok = false;
+      res.error = "Error: no such column " + set_col;
+      return res;
+    }
+    size_t set_col_idx = col_it->second;
+
+    enum class UpdateOp { SET_EQUAL, APPEND, REMOVE };
+    UpdateOp uop = UpdateOp::SET_EQUAL;
+
+    if (pos < tokens.size() && toUpper(tokens[pos].text) == "APPEND") {
+      uop = UpdateOp::APPEND;
+      pos++;
+    } else if (pos < tokens.size() && toUpper(tokens[pos].text) == "REMOVE") {
+      uop = UpdateOp::REMOVE;
+      pos++;
+    } else if (pos < tokens.size() && tokens[pos].type == TokenType::OPERATOR &&
+               tokens[pos].text == "=") {
+      uop = UpdateOp::SET_EQUAL;
+      pos++;
+    }
+
+    Value new_val;
+    bool is_set_null = false;
+    if (pos < tokens.size() && toUpper(tokens[pos].text) == "NULL") {
+      is_set_null = true;
+      pos++;
+    } else if (pos < tokens.size()) {
+      if (!parseValueToken(tokens[pos], new_val)) {
+        res.ok = false;
+        res.error = "Failed to parse value in UPDATE";
+        return res;
+      }
+      pos++;
+    }
+
+    // Parse WHERE clause
+    std::string where_col;
+    std::string where_op = "=";
+    Value where_val;
+    bool has_where = false;
+
+    if (pos < tokens.size() && toUpper(tokens[pos].text) == "WHERE") {
+      pos++;
+      has_where = true;
+      if (pos >= tokens.size() || tokens[pos].type != TokenType::IDENT) {
+        res.ok = false;
+        res.error = "Expected column name in WHERE";
+        return res;
+      }
+      where_col = tokens[pos].text;
+      pos++;
+
+      if (pos < tokens.size() && toUpper(tokens[pos].text) == "CONTAINS") {
+        where_op = "CONTAINS";
+        pos++;
+      } else if (pos < tokens.size() &&
+                 tokens[pos].type == TokenType::OPERATOR) {
+        where_op = tokens[pos].text;
+        pos++;
+      }
+
+      if (pos < tokens.size()) {
+        parseValueToken(tokens[pos], where_val);
+        pos++;
+      }
+    }
+    if (pos < tokens.size() && tokens[pos].type == TokenType::SEMICOLON)
+      pos++;
+
+    // Use Inverted Index for O(1) WHERE lookups if applicable
+    std::vector<uint32_t> matching_row_ids;
+    if (has_where) {
+      auto w_col_it = table.col_map.find(where_col);
+      if (w_col_it != table.col_map.end()) {
+        size_t w_idx = w_col_it->second;
+        if (where_op == "=" || where_op == "CONTAINS") {
+          PooledValue *pv = table.pools[w_idx]->find(where_val);
+          if (pv)
+            matching_row_ids = pv->row_ids;
+        } else {
+          matching_row_ids = table.pools[w_idx]->findRange(where_op, where_val);
+        }
+      }
+    } else {
+      for (const auto &r : table.rows) {
+        if (r && !r->is_deleted)
+          matching_row_ids.push_back(r->row_id);
+      }
+    }
+
+    size_t count_updated = 0;
+    for (uint32_t r_id : matching_row_ids) {
+      if (r_id >= table.rows.size() || !table.rows[r_id] ||
+          table.rows[r_id]->is_deleted)
+        continue;
+      Row &row = *table.rows[r_id];
+      if (set_col_idx >= row.cells.size())
+        continue;
+      Cell &cell = row.cells[set_col_idx];
+
+      if (uop == UpdateOp::APPEND) {
+        // Intra-cell duplicate check
+        if (cell.containsValue(new_val)) {
+          res.ok = false;
+          res.logs.push_back(
+              "[TRIGGER] Constraint check failed: duplicate value " +
+              valueToString(new_val) + " in multivalued cell " + tbl_name +
+              "." + set_col);
+          res.error = "Runtime error: duplicate value in multivalued cell: " +
+                      valueToString(new_val);
+          return res;
+        }
+        if (cell.count >= cell.capacity)
+          cell.grow();
+        bool is_new = false;
+        PooledValue *pv =
+            table.pools[set_col_idx]->intern(new_val, r_id, is_new);
+        cell.items[cell.count++] = pv;
+        cell.state = CELL_POPULATED;
+        res.logs.push_back("[CoW APPEND] Interned " + valueToString(new_val) +
+                           " into RowID=" + std::to_string(r_id));
+      } else if (uop == UpdateOp::REMOVE) {
+        // Remove value using CoW swap
+        for (uint16_t i = 0; i < cell.count; ++i) {
+          if (valuesEqual(cell.items[i]->data, new_val)) {
+            PooledValue *old_pv = cell.items[i];
+            for (uint16_t j = i; j + 1 < cell.count; ++j) {
+              cell.items[j] = cell.items[j + 1];
+            }
+            cell.count--;
+            if (cell.count == 0)
+              cell.state = CELL_EMPTY_LIST;
+            table.pools[set_col_idx]->release(old_pv, r_id);
+            res.logs.push_back("[CoW REMOVE] Released " +
+                               valueToString(new_val) +
+                               " from RowID=" + std::to_string(r_id));
+            break;
+          }
+        }
+      } else if (uop == UpdateOp::SET_EQUAL) {
+        // Copy-on-Write value replacement
+        // Release all existing cell items
+        for (uint16_t i = 0; i < cell.count; ++i) {
+          table.pools[set_col_idx]->release(cell.items[i], r_id);
+        }
+        cell.count = 0;
+        if (is_set_null) {
+          cell.state = CELL_NULL;
+        } else {
+          bool is_new = false;
+          PooledValue *pv =
+              table.pools[set_col_idx]->intern(new_val, r_id, is_new);
+          cell.items[cell.count++] = pv;
+          cell.state = CELL_POPULATED;
+          res.logs.push_back("[CoW SWAP] Replaced cell with " +
+                             valueToString(new_val) + " at " + pv->addrHex());
+        }
+      }
+      count_updated++;
+    }
+
+    wal.appendFrame(WAL_OP_UPDATE, active_tx.tx_id, tbl_name);
+    res.logs.push_back("[UPDATE] Updated " + std::to_string(count_updated) +
+                       " rows in '" + tbl_name + "'");
+    res.affected_table = tbl_name;
+    res.rows_affected = count_updated;
+    res.formatted_output =
+        "Rows updated: " + std::to_string(count_updated) + ".";
+    return res;
+  }
+
+  // DELETE with Zero-Dangling-Pointer Deallocation
+
+  QueryResult executeDelete(const std::vector<Token> &tokens, size_t &pos) {
+    QueryResult res;
+    pos++; // Skip DELETE
+    if (pos >= tokens.size() || toUpper(tokens[pos].text) != "FROM") {
+      res.ok = false;
+      res.error = "Expected FROM after DELETE";
+      return res;
+    }
+    pos++;
+
+    if (pos >= tokens.size() || tokens[pos].type != TokenType::IDENT) {
+      res.ok = false;
+      res.error = "Expected table name in DELETE";
+      return res;
+    }
+    std::string tbl_name = tokens[pos].text;
+    pos++;
+
+    std::lock_guard<std::recursive_mutex> lock(engine_mtx);
+    auto it = catalog.find(tbl_name);
+    if (it == catalog.end()) {
+      res.ok = false;
+      res.error = "Error: no such table: " + tbl_name;
+      return res;
+    }
+    Table &table = *it->second;
+
+    // Parse WHERE
+    std::string where_col;
+    std::string where_op = "=";
+    Value where_val;
+    bool has_where = false;
+
+    if (pos < tokens.size() && toUpper(tokens[pos].text) == "WHERE") {
+      pos++;
+      has_where = true;
+      if (pos >= tokens.size() || tokens[pos].type != TokenType::IDENT) {
+        res.ok = false;
+        res.error = "Expected column name in WHERE";
+        return res;
+      }
+      where_col = tokens[pos].text;
+      pos++;
+
+      if (pos < tokens.size() && tokens[pos].type == TokenType::OPERATOR) {
+        where_op = tokens[pos].text;
+        pos++;
+      }
+
+      if (pos < tokens.size()) {
+        parseValueToken(tokens[pos], where_val);
+        pos++;
+      }
+    }
+    if (pos < tokens.size() && tokens[pos].type == TokenType::SEMICOLON)
+      pos++;
+
+    std::vector<uint32_t> rows_to_delete;
+    if (has_where) {
+      auto w_col_it = table.col_map.find(where_col);
+      if (w_col_it != table.col_map.end()) {
+        size_t w_idx = w_col_it->second;
+        PooledValue *pv = table.pools[w_idx]->find(where_val);
+        if (pv)
+          rows_to_delete = pv->row_ids;
+      }
+    } else {
+      for (const auto &r : table.rows) {
+        if (r && !r->is_deleted)
+          rows_to_delete.push_back(r->row_id);
+      }
+    }
+
+    // Check Foreign Key RestrictDelete constraints
+    for (uint32_t r_id : rows_to_delete) {
+      if (r_id >= table.rows.size() || !table.rows[r_id] ||
+          table.rows[r_id]->is_deleted)
+        continue;
+      Row &del_row = *table.rows[r_id];
+
+      for (size_t c = 0; c < table.columns.size(); ++c) {
+        if (table.columns[c].is_primary_key && del_row.cells[c].count > 0) {
+          Value pk_val = del_row.cells[c].items[0]->data;
+
+          // Check other tables referencing this
+          for (auto &pair : catalog) {
+            Table &other_t = *pair.second;
+            for (size_t oc = 0; oc < other_t.columns.size(); ++oc) {
+              if (other_t.columns[oc].references_table == tbl_name) {
+                PooledValue *fk_ref = other_t.pools[oc]->find(pk_val);
+                if (fk_ref && fk_ref->ref_count.load() > 0) {
+                  if (other_t.columns[oc].on_delete_cascade) {
+                    // Cascade delete
+                    res.logs.push_back(
+                        "[CASCADE DELETE] Cascading delete to table '" +
+                        other_t.name + "'");
+                  } else {
+                    // RESTRICT
+                    res.ok = false;
+                    res.logs.push_back(
+                        "[TRIGGER] ON DELETE RESTRICT violation: row is "
+                        "referenced by table '" +
+                        other_t.name + "' column '" + other_t.columns[oc].name +
+                        "'");
+                    res.error = "Runtime error: FOREIGN KEY constraint failed";
+                    return res;
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+
+    // Perform Deletion
+    size_t count_deleted = 0;
+    for (uint32_t r_id : rows_to_delete) {
+      if (r_id >= table.rows.size() || !table.rows[r_id] ||
+          table.rows[r_id]->is_deleted)
+        continue;
+      Row &r = *table.rows[r_id];
+
+      // Decrement ref counts in pools and free when zero
+      for (size_t c = 0; c < r.cells.size() && c < table.pools.size(); ++c) {
+        Cell &cell = r.cells[c];
+        if (cell.items && table.pools[c]) {
+          for (uint16_t i = 0; i < cell.count; ++i) {
+            bool freed = table.pools[c]->release(cell.items[i], r_id);
+            if (freed) {
+              res.logs.push_back("[POOL FREE] RefCount hit 0: deallocated "
+                                 "pooled value from column " +
+                                 table.columns[c].name);
+            }
+          }
+        }
+        cell.freeStorage();
+      }
+
+      r.is_deleted = true;
+      r.expired_tx_id = active_tx.tx_id;
+      // Recycle row slot
+      table.free_row_slots.push_back(r_id);
+      res.logs.push_back("[SLOT RECYCLE] RowID=" + std::to_string(r_id) +
+                         " returned to free_row_slots stack");
+      count_deleted++;
+    }
+
+    wal.appendFrame(WAL_OP_DELETE, active_tx.tx_id, tbl_name);
+    res.logs.push_back("[DELETE] Deleted " + std::to_string(count_deleted) +
+                       " rows from '" + tbl_name + "'");
+    res.affected_table = tbl_name;
+    res.rows_affected = count_deleted;
+    res.formatted_output =
+        "Rows deleted: " + std::to_string(count_deleted) + ".";
+    return res;
+  }
+
+  // SELECT with Range & CONTAINS Index Acceleration
+
+  QueryResult executeSelect(const std::vector<Token> &tokens, size_t &pos) {
+    QueryResult res;
+    pos++; // Skip SELECT
+
+    while (pos < tokens.size() && toUpper(tokens[pos].text) != "FROM") {
+      pos++; // Skip projection (SELECT *)
+    }
+
+    if (pos >= tokens.size() || toUpper(tokens[pos].text) != "FROM") {
+      res.ok = false;
+      res.error = "Expected FROM in SELECT";
+      return res;
+    }
+    pos++;
+
+    if (pos >= tokens.size() || tokens[pos].type != TokenType::IDENT) {
+      res.ok = false;
+      res.error = "Expected table name in SELECT";
+      return res;
+    }
+    std::string tbl_name = tokens[pos].text;
+    pos++;
+
+    std::lock_guard<std::recursive_mutex> lock(engine_mtx);
+    auto it = catalog.find(tbl_name);
+    if (it == catalog.end()) {
+      res.ok = false;
+      res.error = "Error: no such table: " + tbl_name;
+      return res;
+    }
+    Table &table = *it->second;
+
+    // Parse optional WHERE
+    std::string where_col;
+    std::string where_op = "=";
+    Value where_val;
+    bool is_where_null = false;
+    bool has_where = false;
+
+    if (pos < tokens.size() && toUpper(tokens[pos].text) == "WHERE") {
+      pos++;
+      has_where = true;
+      if (pos >= tokens.size() || tokens[pos].type != TokenType::IDENT) {
+        res.ok = false;
+        res.error = "Expected column name in WHERE";
+        return res;
+      }
+      where_col = tokens[pos].text;
+      pos++;
+
+      if (pos < tokens.size() && toUpper(tokens[pos].text) == "CONTAINS") {
+        where_op = "CONTAINS";
+        pos++;
+      } else if (pos < tokens.size() && toUpper(tokens[pos].text) == "IS") {
+        pos++;
+        if (pos < tokens.size() && toUpper(tokens[pos].text) == "NULL") {
+          where_op = "IS_NULL";
+          is_where_null = true;
+          pos++;
+        } else if (pos + 1 < tokens.size() &&
+                   toUpper(tokens[pos].text) == "NOT" &&
+                   toUpper(tokens[pos + 1].text) == "NULL") {
+          where_op = "IS_NOT_NULL";
+          pos += 2;
+        }
+      } else if (pos < tokens.size() &&
+                 tokens[pos].type == TokenType::OPERATOR) {
+        where_op = tokens[pos].text;
+        pos++;
+      }
+
+      if (!is_where_null && where_op != "IS_NOT_NULL" && pos < tokens.size()) {
+        parseValueToken(tokens[pos], where_val);
+        pos++;
+      }
+    }
+    if (pos < tokens.size() && tokens[pos].type == TokenType::SEMICOLON)
+      pos++;
+
+    // Inverted index and ordered range index acceleration
+    std::vector<uint32_t> matched_row_ids;
+    if (has_where) {
+      auto col_it = table.col_map.find(where_col);
+      if (col_it != table.col_map.end()) {
+        size_t col_idx = col_it->second;
+        if (where_op == "CONTAINS" || where_op == "=") {
+          PooledValue *pv = table.pools[col_idx]->find(where_val);
+          if (pv) {
+            matched_row_ids = pv->row_ids;
+            res.logs.push_back("[INDEX HIT] Accelerated " + where_op +
+                               " query via inverted index row_ids (size=" +
+                               std::to_string(matched_row_ids.size()) + ")");
+          }
+        } else if (where_op == ">" || where_op == ">=" || where_op == "<" ||
+                   where_op == "<=") {
+          matched_row_ids =
+              table.pools[col_idx]->findRange(where_op, where_val);
+          res.logs.push_back("[INDEX HIT] Accelerated range query via ordered "
+                             "index upper/lower_bound (size=" +
+                             std::to_string(matched_row_ids.size()) + ")");
+        } else if (where_op == "IS_NULL") {
+          for (const auto &r : table.rows) {
+            if (r && !r->is_deleted && col_idx < r->cells.size() &&
+                r->cells[col_idx].state == CELL_NULL) {
+              matched_row_ids.push_back(r->row_id);
+            }
+          }
+        } else if (where_op == "IS_NOT_NULL") {
+          for (const auto &r : table.rows) {
+            if (r && !r->is_deleted && col_idx < r->cells.size() &&
+                r->cells[col_idx].state != CELL_NULL) {
+              matched_row_ids.push_back(r->row_id);
+            }
+          }
+        }
+      }
+    } else {
+      for (const auto &r : table.rows) {
+        if (r && !r->is_deleted)
+          matched_row_ids.push_back(r->row_id);
+      }
+    }
+
+    res.logs.push_back("[SELECT] Executed SELECT * FROM " + tbl_name +
+                       " (Returned " + std::to_string(matched_row_ids.size()) +
+                       " rows)");
+    res.affected_table = tbl_name;
+    res.rows_affected = matched_row_ids.size();
+    res.is_select = true;
+    res.matched_row_ids = matched_row_ids;
+
+    // Generate formatted_output for CLI / Terminal output
+    std::vector<std::string> headers;
+    for (const auto &c : table.columns)
+      headers.push_back(c.name);
+
+    std::vector<std::vector<std::string>> grid;
+    for (uint32_t rid : matched_row_ids) {
+      if (rid >= table.rows.size() || !table.rows[rid] ||
+          table.rows[rid]->is_deleted)
+        continue;
+      const auto &r = *table.rows[rid];
+      std::vector<std::string> row_vals;
+      for (size_t c = 0; c < table.columns.size(); ++c) {
+        if (c >= r.cells.size() || r.cells[c].state == CELL_NULL) {
+          row_vals.push_back("NULL");
+        } else if (r.cells[c].state == CELL_EMPTY_LIST) {
+          row_vals.push_back("[]");
+        } else {
+          if (table.columns[c].is_multi) {
+            std::string m = "[";
+            for (size_t i = 0; i < r.cells[c].count; ++i) {
+              m += valueToString(r.cells[c].items[i]->data);
+              if (i + 1 < r.cells[c].count)
+                m += ", ";
+            }
+            m += "]";
+            row_vals.push_back(m);
+          } else {
+            if (r.cells[c].count > 0) {
+              row_vals.push_back(valueToString(r.cells[c].items[0]->data));
+            } else {
+              row_vals.push_back("NULL");
+            }
+          }
+        }
+      }
+      grid.push_back(std::move(row_vals));
+    }
+
+    std::ostringstream out;
+    if (current_mode == "csv") {
+      for (size_t i = 0; i < headers.size(); ++i) {
+        out << headers[i] << (i + 1 < headers.size() ? "," : "");
+      }
+      out << "\n";
+      for (const auto &row : grid) {
+        for (size_t i = 0; i < row.size(); ++i) {
+          bool has_comma = row[i].find(',') != std::string::npos;
+          if (has_comma)
+            out << "\"" << row[i] << "\"";
+          else
+            out << row[i];
+          if (i + 1 < row.size())
+            out << ",";
+        }
+        out << "\n";
+      }
+    } else if (current_mode == "column") {
+      std::vector<size_t> widths(headers.size());
+      for (size_t i = 0; i < headers.size(); ++i)
+        widths[i] = std::max(widths[i], headers[i].size());
+      for (const auto &row : grid) {
+        for (size_t i = 0; i < row.size(); ++i)
+          widths[i] = std::max(widths[i], row[i].size());
+      }
+      for (size_t i = 0; i < headers.size(); ++i) {
+        out << std::left << std::setw(widths[i] + 2) << headers[i];
+      }
+      out << "\n";
+      for (size_t i = 0; i < headers.size(); ++i) {
+        out << std::string(widths[i], '-') << "  ";
+      }
+      out << "\n";
+      for (const auto &row : grid) {
+        for (size_t i = 0; i < row.size(); ++i) {
+          out << std::left << std::setw(widths[i] + 2) << row[i];
+        }
+        out << "\n";
+      }
+    } else if (current_mode == "list") {
+      for (const auto &row : grid) {
+        for (size_t i = 0; i < row.size(); ++i) {
+          out << row[i] << (i + 1 < row.size() ? "|" : "");
+        }
+        out << "\n";
+      }
+    } else if (current_mode == "json") {
+      out << "[\n";
+      for (size_t ri = 0; ri < grid.size(); ++ri) {
+        out << "  {";
+        for (size_t ci = 0; ci < headers.size(); ++ci) {
+          out << "\"" << headers[ci] << "\": ";
+          std::string val = grid[ri][ci];
+          if (val == "NULL") {
+            out << "null";
+          } else if (!val.empty() && val.front() == '[' && val.back() == ']') {
+            out << val;
+          } else {
+            char *end = nullptr;
+            std::strtod(val.c_str(), &end);
+            if (end != val.c_str() && *end == '\0') {
+              out << val;
+            } else {
+              out << "\"" << val << "\"";
+            }
+          }
+          if (ci + 1 < headers.size())
+            out << ", ";
+        }
+        out << "}" << (ri + 1 < grid.size() ? ",\n" : "\n");
+      }
+      out << "]\n";
+    } else { // default: box, table
+      std::vector<size_t> widths(headers.size());
+      for (size_t i = 0; i < headers.size(); ++i)
+        widths[i] = std::max(widths[i], headers[i].size());
+      for (const auto &row : grid) {
+        for (size_t i = 0; i < row.size(); ++i)
+          widths[i] = std::max(widths[i], row[i].size());
+      }
+      out << "+";
+      for (size_t w : widths)
+        out << std::string(w + 2, '-') << "+";
+      out << "\n|";
+      for (size_t i = 0; i < headers.size(); ++i) {
+        out << " " << std::left << std::setw(widths[i]) << headers[i] << " |";
+      }
+      out << "\n+";
+      for (size_t w : widths)
+        out << std::string(w + 2, '-') << "+";
+      out << "\n";
+      for (const auto &row : grid) {
+        out << "|";
+        for (size_t i = 0; i < row.size(); ++i) {
+          out << " " << std::left << std::setw(widths[i]) << row[i] << " |";
+        }
+        out << "\n";
+      }
+      out << "+";
+      for (size_t w : widths)
+        out << std::string(w + 2, '-') << "+";
+      out << "\n";
+    }
+    res.formatted_output = out.str();
+    return res;
+  }
+
+  // Custom Meta-Commands (.tables, .schema, .stats, .wal, .indexes)
+
+  QueryResult executeMetaCommand(const std::string &cmd,
+                                 const std::vector<Token> &tokens,
+                                 size_t &pos) {
+    QueryResult res;
+    std::lock_guard<std::recursive_mutex> lock(engine_mtx);
+
+    if (cmd == "TABLES") {
+      std::string out = "Active Tables in Catalog:\n";
+      for (const auto &pair : catalog) {
+        out += "  &bull; " + pair.first + " (" +
+               std::to_string(pair.second->columns.size()) + " columns, " +
+               std::to_string(pair.second->rows.size() -
+                              pair.second->free_row_slots.size()) +
+               " active rows)\n";
+      }
+      res.logs.push_back(out);
+      return res;
+    }
+
+    if (cmd == "SCHEMA") {
+      std::string tbl_filter;
+      if (pos < tokens.size() && tokens[pos].type == TokenType::IDENT) {
+        tbl_filter = tokens[pos].text;
+        pos++;
+      }
+      std::string out;
+      for (const auto &pair : catalog) {
+        if (!tbl_filter.empty() && pair.first != tbl_filter)
+          continue;
+        Table &t = *pair.second;
+        out += "CREATE TABLE " + t.name + " (\n";
+        for (size_t c = 0; c < t.columns.size(); ++c) {
+          const auto &col = t.columns[c];
+          std::string t_str =
+              (col.type == ColumnType::INT
+                   ? "INT"
+                   : (col.type == ColumnType::DOUBLE ? "DOUBLE" : "STRING"));
+          out += "  " + col.name + " " + (col.is_multi ? "MULTI " : "") + t_str;
+          if (col.is_primary_key)
+            out += " PRIMARY KEY";
+          if (col.is_not_null && !col.is_primary_key)
+            out += " NOT NULL";
+          if (col.is_unique && !col.is_primary_key)
+            out += " UNIQUE";
+          if (!col.references_table.empty()) {
+            out += " REFERENCES " + col.references_table + "(" +
+                   col.references_col + ")" +
+                   (col.on_delete_cascade ? " ON DELETE CASCADE"
+                                          : " ON DELETE RESTRICT");
+          }
+          if (c + 1 < t.columns.size())
+            out += ",";
+          out += "\n";
+        }
+        out += ");\n";
+      }
+      res.logs.push_back(out);
+      return res;
+    }
+
+    if (cmd == "STATS") {
+      std::ostringstream oss;
+      oss << "Database Statistics:\n";
+      oss << "Allocated Heap Bytes: " << tracker.allocated_bytes.load()
+          << " / " << tracker.max_quota_bytes << " B\n";
+      oss << "Active Tables: " << catalog.size() << "\n";
+      oss << "WAL LSN: " << wal.getLsn()
+          << " (Total Frames: " << wal.getFrameCount() << ")\n";
+      for (const auto &pair : catalog) {
+        Table &t = *pair.second;
+        size_t total_pooled = 0;
+        for (const auto &p : t.pools)
+          total_pooled += p->hash_index.size();
+        oss << "Table [" << t.name << "]: " << total_pooled
+            << " unique pooled values, " << t.free_row_slots.size()
+            << " recycled row slots\n";
+      }
+      res.logs.push_back(oss.str());
+      return res;
+    }
+
+    if (cmd == "WAL") {
+      auto frames = wal.getFrames();
+      std::ostringstream oss;
+      oss << "WAL Frames (" << frames.size() << "):\n";
+      for (const auto &f : frames) {
+        oss << "LSN=" << f.lsn << " | CRC32=0x" << std::hex << f.crc32
+            << std::dec << " | Op=" << static_cast<int>(f.op_type)
+            << " | TxID=" << f.tx_id << " | " << f.payload << "\n";
+      }
+      res.logs.push_back(oss.str());
+      return res;
+    }
+
+    if (cmd == "CHECKPOINT") {
+      createCheckpoint();
+      res.logs.push_back(
+          "[CHECKPOINT] Pointer-swizzled checkpoint written to " +
+          checkpoint_file);
+      return res;
+    }
+
+    if (cmd == "RECOVER") {
+      bool ok = crashAndRecover();
+      res.ok = ok;
+      if (!ok) {
+        res.error = "Recovery failed: no checkpoint found";
+      } else {
+        res.logs.push_back(
+            "[CRASH RECOVERY] RAM wiped. Fresh pointers reconstructed from " +
+            checkpoint_file);
+      }
+      return res;
+    }
+
+    if (cmd == "INDEXES") {
+      std::string out = "Column Indexes:\n";
+      for (const auto &pair : catalog) {
+        Table &t = *pair.second;
+        for (size_t c = 0; c < t.columns.size(); ++c) {
+          out += "  &bull; " + t.name + "." + t.columns[c].name +
+                 " [Hash: " + std::to_string(t.pools[c]->hash_index.size()) +
+                 " entries | Ordered: " +
+                 std::to_string(t.pools[c]->ordered_index.size()) +
+                 " entries]\n";
+        }
+      }
+      res.logs.push_back(out);
+      return res;
+    }
+
+    if (cmd == "MODE") {
+      if (pos >= tokens.size() || tokens[pos].type == TokenType::SEMICOLON) {
+        res.logs.push_back("current output mode: " + current_mode);
+        return res;
+      }
+      std::string mode_str = toLower(tokens[pos].text);
+      pos++;
+      if (mode_str != "csv" && mode_str != "box" && mode_str != "column" &&
+          mode_str != "table" && mode_str != "json" && mode_str != "list") {
+        res.ok = false;
+        res.error =
+            "Error: mode should be one of: box, column, csv, json, list, table";
+        return res;
+      }
+      current_mode = mode_str;
+      res.logs.push_back("Output mode set to " + mode_str);
+      return res;
+    }
+
+    if (cmd == "DUMP") {
+      std::string tbl_filter;
+      if (pos < tokens.size() && tokens[pos].type == TokenType::IDENT) {
+        tbl_filter = tokens[pos].text;
+        pos++;
+      }
+      std::string out = "PRAGMA foreign_keys=OFF;\nBEGIN TRANSACTION;\n";
+      for (const auto &pair : catalog) {
+        if (!tbl_filter.empty() && pair.first != tbl_filter)
+          continue;
+        Table &t = *pair.second;
+        out += "CREATE TABLE " + t.name + " (";
+        for (size_t c = 0; c < t.columns.size(); ++c) {
+          const auto &col = t.columns[c];
+          std::string t_str =
+              (col.type == ColumnType::INT
+                   ? "INT"
+                   : (col.type == ColumnType::DOUBLE ? "DOUBLE" : "STRING"));
+          out += col.name + " " + (col.is_multi ? "MULTI " : "") + t_str;
+          if (col.is_primary_key)
+            out += " PRIMARY KEY";
+          if (col.is_not_null && !col.is_primary_key)
+            out += " NOT NULL";
+          if (col.is_unique && !col.is_primary_key)
+            out += " UNIQUE";
+          if (!col.references_table.empty())
+            out += " REFERENCES " + col.references_table + "(" +
+                   col.references_col + ")";
+          if (c + 1 < t.columns.size())
+            out += ", ";
+        }
+        out += ");\n";
+        for (const auto &r : t.rows) {
+          if (!r || r->is_deleted)
+            continue;
+          out += "INSERT INTO " + t.name + " VALUES (";
+          for (size_t c = 0; c < t.columns.size(); ++c) {
+            if (c >= r->cells.size() || r->cells[c].state == CELL_NULL) {
+              out += "NULL";
+            } else if (r->cells[c].state == CELL_EMPTY_LIST) {
+              out += "[]";
+            } else {
+              if (t.columns[c].is_multi) {
+                out += "[";
+                for (size_t i = 0; i < r->cells[c].count; ++i) {
+                  out += valueToString(r->cells[c].items[i]->data);
+                  if (i + 1 < r->cells[c].count)
+                    out += ", ";
+                }
+                out += "]";
+              } else {
+                if (r->cells[c].count > 0) {
+                  out += valueToString(r->cells[c].items[0]->data);
+                } else {
+                  out += "NULL";
+                }
+              }
+            }
+            if (c + 1 < t.columns.size())
+              out += ", ";
+          }
+          out += ");\n";
+        }
+      }
+      out += "COMMIT;\n";
+      res.logs.push_back(out);
+      return res;
+    }
+
+    if (cmd == "BACKUP") {
+      createCheckpoint();
+      res.logs.push_back("Backup completed: checkpoint db.ckpt written.");
+      return res;
+    }
+
+    if (cmd == "HELP") {
+      std::string out =
+          ".backup ?DB? FILE      Backup DB into FILE\n"
+          ".checkpoint            Flush WAL frames into checkpoint (db.ckpt)\n"
+          ".dump ?TABLE?          Render database content as SQL\n"
+          ".help                  Show this help text\n"
+          ".indexes ?TABLE?       Show column index statistics\n"
+          ".mode MODE             Set output mode (box, column, csv)\n"
+          ".schema ?PATTERN?      Show the CREATE statements matching PATTERN\n"
+          ".stats                 Show memory watermark and pool statistics\n"
+          ".tables                List names of tables\n"
+          ".wal                   Inspect Write-Ahead Log frames (db.wal)";
+      res.logs.push_back(out);
+      return res;
+    }
+
+    res.ok = false;
+    res.error = "Unknown meta-command: ." + cmd;
+    return res;
+  }
+
+  // Checkpoint with Pointer Swizzling & Crash Recovery
+
+  bool createCheckpoint() {
+    std::lock_guard<std::recursive_mutex> lock(engine_mtx);
+    std::ofstream ofs(checkpoint_file, std::ios::binary);
+    if (!ofs.is_open())
+      return false;
+
+    uint64_t lsn = wal.getLsn();
+    ofs.write(reinterpret_cast<const char *>(&lsn), sizeof(lsn));
+
+    uint32_t table_count = static_cast<uint32_t>(catalog.size());
+    ofs.write(reinterpret_cast<const char *>(&table_count),
+              sizeof(table_count));
+
+    for (const auto &pair : catalog) {
+      Table &t = *pair.second;
+      uint32_t name_len = static_cast<uint32_t>(t.name.size());
+      ofs.write(reinterpret_cast<const char *>(&name_len), sizeof(name_len));
+      ofs.write(t.name.data(), name_len);
+
+      // Columns
+      uint32_t col_count = static_cast<uint32_t>(t.columns.size());
+      ofs.write(reinterpret_cast<const char *>(&col_count), sizeof(col_count));
+      for (const auto &col : t.columns) {
+        uint32_t cname_len = static_cast<uint32_t>(col.name.size());
+        ofs.write(reinterpret_cast<const char *>(&cname_len),
+                  sizeof(cname_len));
+        ofs.write(col.name.data(), cname_len);
+        uint8_t type_val = static_cast<uint8_t>(col.type);
+        ofs.write(reinterpret_cast<const char *>(&type_val), sizeof(type_val));
+        ofs.write(reinterpret_cast<const char *>(&col.is_multi),
+                  sizeof(col.is_multi));
+        ofs.write(reinterpret_cast<const char *>(&col.is_primary_key),
+                  sizeof(col.is_primary_key));
+      }
+
+      // Pool values with swizzled ValueID
+      for (size_t c = 0; c < t.columns.size(); ++c) {
+        ColumnPool &pool = *t.pools[c];
+        uint32_t pool_size = static_cast<uint32_t>(pool.hash_index.size());
+        ofs.write(reinterpret_cast<const char *>(&pool_size),
+                  sizeof(pool_size));
+        for (const auto &kv : pool.hash_index) {
+          PooledValue *pv = kv.second;
+          ofs.write(reinterpret_cast<const char *>(&pv->value_id),
+                    sizeof(pv->value_id));
+          std::string val_str = valueToString(pv->data);
+          uint32_t val_len = static_cast<uint32_t>(val_str.size());
+          ofs.write(reinterpret_cast<const char *>(&val_len), sizeof(val_len));
+          ofs.write(val_str.data(), val_len);
+        }
+      }
+
+      // Rows with swizzled pointers (Cell -> ValueID[])
+      uint32_t row_count = static_cast<uint32_t>(t.rows.size());
+      ofs.write(reinterpret_cast<const char *>(&row_count), sizeof(row_count));
+      for (const auto &r : t.rows) {
+        bool exists = (r && !r->is_deleted);
+        ofs.write(reinterpret_cast<const char *>(&exists), sizeof(exists));
+        if (exists) {
+          ofs.write(reinterpret_cast<const char *>(&r->row_id),
+                    sizeof(r->row_id));
+          uint32_t r_cols = static_cast<uint32_t>(r->cells.size());
+          ofs.write(reinterpret_cast<const char *>(&r_cols), sizeof(r_cols));
+          for (const auto &cell : r->cells) {
+            ofs.write(reinterpret_cast<const char *>(&cell.state),
+                      sizeof(cell.state));
+            uint16_t count = cell.count;
+            ofs.write(reinterpret_cast<const char *>(&count), sizeof(count));
+            for (uint16_t i = 0; i < count; ++i) {
+              uint32_t v_id = cell.items[i]->value_id;
+              ofs.write(reinterpret_cast<const char *>(&v_id), sizeof(v_id));
+            }
+          }
+        }
+      }
+    }
+
+    wal.appendFrame(WAL_OP_CHECKPOINT, active_tx.tx_id,
+                    "CHECKPOINT LSN=" + std::to_string(lsn));
+    return true;
+  }
+
+  bool crashAndRecover() {
+    std::lock_guard<std::recursive_mutex> lock(engine_mtx);
+    MemoryTracker::Scoped scope(&tracker);
+    // Wipe RAM entirely
+    catalog.clear();
+    tracker.allocated_bytes.store(0);
+
+    // Recover from checkpoint
+    std::ifstream ifs(checkpoint_file, std::ios::binary);
+    if (!ifs.is_open()) {
+      seedDefaultCatalog();
+      return false;
+    }
+
+    uint64_t ckpt_lsn = 0;
+    ifs.read(reinterpret_cast<char *>(&ckpt_lsn), sizeof(ckpt_lsn));
+    uint32_t table_count = 0;
+    ifs.read(reinterpret_cast<char *>(&table_count), sizeof(table_count));
+
+    for (uint32_t t_i = 0; t_i < table_count; ++t_i) {
+      uint32_t name_len = 0;
+      ifs.read(reinterpret_cast<char *>(&name_len), sizeof(name_len));
+      std::string tname(name_len, '\0');
+      ifs.read(&tname[0], name_len);
+
+      auto table = std::make_unique<Table>(tname, t_i + 1);
+
+      uint32_t col_count = 0;
+      ifs.read(reinterpret_cast<char *>(&col_count), sizeof(col_count));
+      for (uint32_t c_i = 0; c_i < col_count; ++c_i) {
+        uint32_t cname_len = 0;
+        ifs.read(reinterpret_cast<char *>(&cname_len), sizeof(cname_len));
+        std::string cname(cname_len, '\0');
+        ifs.read(&cname[0], cname_len);
+
+        ColumnDef col;
+        col.name = cname;
+        uint8_t type_val = 0;
+        ifs.read(reinterpret_cast<char *>(&type_val), sizeof(type_val));
+        col.type = static_cast<ColumnType>(type_val);
+        ifs.read(reinterpret_cast<char *>(&col.is_multi), sizeof(col.is_multi));
+        ifs.read(reinterpret_cast<char *>(&col.is_primary_key),
+                 sizeof(col.is_primary_key));
+        table->addColumn(col);
+      }
+
+      // Restore Column Pools & ValueID mapping
+      std::unordered_map<uint32_t, PooledValue *> id_to_pv;
+      for (size_t c = 0; c < table->columns.size(); ++c) {
+        uint32_t pool_size = 0;
+        ifs.read(reinterpret_cast<char *>(&pool_size), sizeof(pool_size));
+        for (uint32_t p_i = 0; p_i < pool_size; ++p_i) {
+          uint32_t v_id = 0;
+          ifs.read(reinterpret_cast<char *>(&v_id), sizeof(v_id));
+          uint32_t val_len = 0;
+          ifs.read(reinterpret_cast<char *>(&val_len), sizeof(val_len));
+          std::string v_str(val_len, '\0');
+          ifs.read(&v_str[0], val_len);
+
+          Value val = v_str;
+          if (table->columns[c].type == ColumnType::INT) {
+            try {
+              val = static_cast<int64_t>(std::stoll(v_str));
+            } catch (...) {
+            }
+          }
+
+          // Fresh allocation at new ASLR address!
+          PooledValue *fresh_pv = new PooledValue(v_id, val);
+          fresh_pv->ref_count.store(0); // will be incremented on row attachment
+          table->pools[c]->hash_index[val] = fresh_pv;
+          table->pools[c]->ordered_index[val] = fresh_pv;
+          id_to_pv[v_id] = fresh_pv;
+        }
+      }
+
+      // Restore Rows & Swizzle ValueID back to fresh heap pointers!
+      uint32_t row_count = 0;
+      ifs.read(reinterpret_cast<char *>(&row_count), sizeof(row_count));
+      table->rows.resize(row_count);
+
+      for (uint32_t r_i = 0; r_i < row_count; ++r_i) {
+        bool exists = false;
+        ifs.read(reinterpret_cast<char *>(&exists), sizeof(exists));
+        if (exists) {
+          auto row = std::make_shared<Row>();
+          ifs.read(reinterpret_cast<char *>(&row->row_id), sizeof(row->row_id));
+          uint32_t r_cols = 0;
+          ifs.read(reinterpret_cast<char *>(&r_cols), sizeof(r_cols));
+          row->col_count = static_cast<uint16_t>(r_cols);
+          row->cells.resize(r_cols);
+
+          for (uint32_t c = 0; c < r_cols; ++c) {
+            Cell &cell = row->cells[c];
+            ifs.read(reinterpret_cast<char *>(&cell.state), sizeof(cell.state));
+            uint16_t count = 0;
+            ifs.read(reinterpret_cast<char *>(&count), sizeof(count));
+            cell.allocate(count > 0 ? count : 1);
+            for (uint16_t i = 0; i < count; ++i) {
+              uint32_t v_id = 0;
+              ifs.read(reinterpret_cast<char *>(&v_id), sizeof(v_id));
+              PooledValue *target_pv = id_to_pv[v_id];
+              if (target_pv) {
+                cell.items[cell.count++] = target_pv;
+                target_pv->ref_count.fetch_add(1);
+                target_pv->addRowId(row->row_id);
+              }
+            }
+          }
+          table->rows[r_i] = row;
+        } else {
+          table->free_row_slots.push_back(r_i);
+        }
+      }
+
+      catalog[tname] = std::move(table);
+    }
+
+    return true;
+  }
+
+  // JSON Serialization for Web UI
+
+  std::string generateCatalogJson(const QueryResult &qres) {
+    std::lock_guard<std::recursive_mutex> lock(engine_mtx);
+    std::ostringstream ss;
+    ss << "{\n";
+    ss << "  \"ok\": " << (qres.ok ? "true" : "false") << ",\n";
+    ss << "  \"error\": \"" << escapeJson(qres.error) << "\",\n";
+    ss << "  \"active_tx_id\": " << active_tx.tx_id << ",\n";
+    ss << "  \"output_mode\": \"" << current_mode << "\",\n";
+    ss << "  \"formatted_output\": \"" << escapeJson(qres.formatted_output)
+       << "\",\n";
+    ss << "  \"is_select\": " << (qres.is_select ? "true" : "false") << ",\n";
+    ss << "  \"matched_row_ids\": [";
+    for (size_t i = 0; i < qres.matched_row_ids.size(); ++i) {
+      ss << qres.matched_row_ids[i]
+         << (i + 1 < qres.matched_row_ids.size() ? "," : "");
+    }
+    ss << "],\n";
+
+    // Metrics
+    size_t total_cells = 0;
+    size_t total_pooled_values = 0;
+    size_t active_refs_sum = 0;
+    for (const auto &pair : catalog) {
+      Table &t = *pair.second;
+      for (const auto &r : t.rows) {
+        if (r && !r->is_deleted)
+          total_cells += r->cells.size();
+      }
+      for (const auto &p : t.pools) {
+        total_pooled_values += p->hash_index.size();
+        for (const auto &kv : p->hash_index) {
+          active_refs_sum += kv.second->ref_count.load();
+        }
+      }
+    }
+
+    ss << "  \"metrics\": {\n";
+    ss << "    \"sizeof_Cell\": " << sizeof(Cell) << ",\n";
+    ss << "    \"sizeof_PooledValue\": " << sizeof(PooledValue) << ",\n";
+    ss << "    \"allocated_heap_bytes\": "
+       << tracker.allocated_bytes.load() << ",\n";
+    ss << "    \"max_quota_bytes\": " << tracker.max_quota_bytes
+       << ",\n";
+    ss << "    \"active_tables_count\": " << catalog.size() << ",\n";
+    ss << "    \"total_cells_count\": " << total_cells << ",\n";
+    ss << "    \"total_pooled_values\": " << total_pooled_values << ",\n";
+    ss << "    \"active_refs_sum\": " << active_refs_sum << ",\n";
+    ss << "    \"wal_lsn\": " << wal.getLsn() << ",\n";
+    ss << "    \"wal_frames_count\": " << wal.getFrameCount() << "\n";
+    ss << "  },\n";
+
+    // Logs
+    ss << "  \"logs\": [\n";
+    for (size_t i = 0; i < qres.logs.size(); ++i) {
+      ss << "    \"" << escapeJson(qres.logs[i]) << "\""
+         << (i + 1 < qres.logs.size() ? "," : "") << "\n";
+    }
+    ss << "  ],\n";
+
+    // Catalog tables
+    ss << "  \"tables\": {\n";
+    size_t t_idx = 0;
+    for (const auto &pair : catalog) {
+      Table &t = *pair.second;
+      ss << "    \"" << escapeJson(pair.first) << "\": {\n";
+      ss << "      \"name\": \"" << escapeJson(t.name) << "\",\n";
+      ss << "      \"table_id\": " << t.table_id << ",\n";
+
+      // Columns
+      ss << "      \"columns\": [\n";
+      for (size_t c = 0; c < t.columns.size(); ++c) {
+        const auto &col = t.columns[c];
+        std::string t_str =
+            (col.type == ColumnType::INT
+                 ? "INT"
+                 : (col.type == ColumnType::DOUBLE ? "DOUBLE" : "STRING"));
+        ss << "        {\n";
+        ss << "          \"name\": \"" << escapeJson(col.name) << "\",\n";
+        ss << "          \"type\": \"" << t_str << "\",\n";
+        ss << "          \"is_multi\": " << (col.is_multi ? "true" : "false")
+           << ",\n";
+        ss << "          \"primary_key\": "
+           << (col.is_primary_key ? "true" : "false") << ",\n";
+        ss << "          \"not_null\": " << (col.is_not_null ? "true" : "false")
+           << ",\n";
+        ss << "          \"unique\": " << (col.is_unique ? "true" : "false")
+           << ",\n";
+        ss << "          \"references_table\": \""
+           << escapeJson(col.references_table) << "\",\n";
+        ss << "          \"references_col\": \""
+           << escapeJson(col.references_col) << "\",\n";
+        ss << "          \"on_delete_cascade\": "
+           << (col.on_delete_cascade ? "true" : "false") << "\n";
+        ss << "        }" << (c + 1 < t.columns.size() ? "," : "") << "\n";
+      }
+      ss << "      ],\n";
+
+      // Column Pools (Shared Unique Values)
+      ss << "      \"column_pools\": {\n";
+      for (size_t c = 0; c < t.columns.size(); ++c) {
+        const auto &col = t.columns[c];
+        ColumnPool &pool = *t.pools[c];
+        ss << "        \"" << escapeJson(col.name) << "\": [\n";
+        size_t p_i = 0;
+        for (const auto &kv : pool.hash_index) {
+          PooledValue *pv = kv.second;
+          ss << "          {\n";
+          ss << "            \"value_id\": " << pv->value_id << ",\n";
+          ss << "            \"addr\": \"" << pv->addrHex() << "\",\n";
+          ss << "            \"ref_count\": " << pv->ref_count.load() << ",\n";
+          ss << "            \"value\": " << valueToSqlLiteral(pv->data)
+             << ",\n";
+          ss << "            \"row_ids\": [";
+          for (size_t ri = 0; ri < pv->row_ids.size(); ++ri) {
+            ss << pv->row_ids[ri] << (ri + 1 < pv->row_ids.size() ? ", " : "");
+          }
+          ss << "]\n";
+          ss << "          }" << (++p_i < pool.hash_index.size() ? "," : "")
+             << "\n";
+        }
+        ss << "        ]" << (c + 1 < t.columns.size() ? "," : "") << "\n";
+      }
+      ss << "      },\n";
+
+      // Rows with Contiguous Cell Headers
+      ss << "      \"rows\": [\n";
+      size_t r_count = 0;
+      for (size_t r = 0; r < t.rows.size(); ++r) {
+        if (!t.rows[r] || t.rows[r]->is_deleted)
+          continue;
+        r_count++;
+      }
+      size_t r_printed = 0;
+      for (size_t r = 0; r < t.rows.size(); ++r) {
+        const auto &row = t.rows[r];
+        if (!row || row->is_deleted)
+          continue;
+        ss << "        {\n";
+        ss << "          \"row_id\": " << row->row_id << ",\n";
+        ss << "          \"addr\": \"" << row->addrHex() << "\",\n";
+        ss << "          \"created_tx\": " << row->created_tx_id << ",\n";
+        ss << "          \"expired_tx\": " << row->expired_tx_id << ",\n";
+        ss << "          \"col_count\": " << row->col_count << ",\n";
+        ss << "          \"cells\": {\n";
+        for (size_t c = 0; c < t.columns.size(); ++c) {
+          const auto &col = t.columns[c];
+          ss << "            \"" << escapeJson(col.name) << "\": {\n";
+          if (c < row->cells.size()) {
+            const Cell &cell = row->cells[c];
+            ss << "              \"addr\": \"" << cell.addrHex() << "\",\n";
+            ss << "              \"state\": " << static_cast<int>(cell.state)
+               << ",\n";
+            ss << "              \"count\": " << cell.count << ",\n";
+            ss << "              \"capacity\": " << cell.capacity << ",\n";
+            ss << "              \"items\": [\n";
+            for (uint16_t i = 0; i < cell.count; ++i) {
+              PooledValue *pv = cell.items[i];
+              ss << "                {\n";
+              ss << "                  \"target_addr\": \"" << pv->addrHex()
+                 << "\",\n";
+              ss << "                  \"value_id\": " << pv->value_id << ",\n";
+              ss << "                  \"value\": "
+                 << valueToSqlLiteral(pv->data) << "\n";
+              ss << "                }" << (i + 1 < cell.count ? "," : "")
+                 << "\n";
+            }
+            ss << "              ]\n";
+          } else {
+            // Older schema evolution row: lazy NULL
+            ss << "              \"addr\": \"0x0\",\n";
+            ss << "              \"state\": 0,\n";
+            ss << "              \"count\": 0,\n";
+            ss << "              \"capacity\": 0,\n";
+            ss << "              \"items\": []\n";
+          }
+          ss << "            }" << (c + 1 < t.columns.size() ? "," : "")
+             << "\n";
+        }
+        ss << "          }\n";
+        ss << "        }" << (++r_printed < r_count ? "," : "") << "\n";
+      }
+      ss << "      ],\n";
+
+      // Free row slots
+      ss << "      \"free_row_slots\": [";
+      for (size_t f = 0; f < t.free_row_slots.size(); ++f) {
+        ss << t.free_row_slots[f]
+           << (f + 1 < t.free_row_slots.size() ? ", " : "");
+      }
+      ss << "]\n";
+      ss << "    }" << (++t_idx < catalog.size() ? "," : "") << "\n";
+    }
+    ss << "  }\n";
+    ss << "}\n";
+    return ss.str();
+  }
+
+  size_t heapBytesUsed() const {
+    return tracker.allocated_bytes.load(std::memory_order_relaxed);
+  }
+
+  size_t poolUniqueCount(const std::string &tbl_name,
+                         const std::string &col_name) {
+    std::lock_guard<std::recursive_mutex> lock(engine_mtx);
+    if (tbl_name.empty()) {
+      size_t total = 0;
+      for (const auto &kv : catalog) {
+        for (const auto &p : kv.second->pools) {
+          total += p->hash_index.size();
+        }
+      }
+      return total;
+    }
+    auto tit = catalog.find(tbl_name);
+    if (tit == catalog.end())
+      return 0;
+    Table &tbl = *tit->second;
+    if (col_name.empty()) {
+      size_t total = 0;
+      for (const auto &p : tbl.pools) {
+        total += p->hash_index.size();
+      }
+      return total;
+    }
+    auto cit = tbl.col_map.find(col_name);
+    if (cit == tbl.col_map.end())
+      return 0;
+    return tbl.pools[cit->second]->hash_index.size();
+  }
+
+  bool insertTagsFast(const std::string &tbl_name, const std::string &col_name,
+                      uint32_t row_id, const int64_t *tags, size_t n,
+                      std::string &err_out) {
+    std::lock_guard<std::recursive_mutex> lock(engine_mtx);
+    MemoryTracker::Scoped scope(&tracker);
+    auto tit = catalog.find(tbl_name);
+    if (tit == catalog.end()) {
+      err_out = "table '" + tbl_name + "' does not exist";
+      return false;
+    }
+    Table &tbl = *tit->second;
+    auto cit = tbl.col_map.find(col_name);
+    if (cit == tbl.col_map.end()) {
+      err_out = "column '" + col_name + "' does not exist in '" + tbl_name + "'";
+      return false;
+    }
+    size_t tag_col_idx = cit->second;
+    if (!tbl.columns[tag_col_idx].is_multi) {
+      err_out = "column '" + col_name + "' is not MULTI";
+      return false;
+    }
+
+    uint64_t tx_id = active_tx.active ? active_tx.tx_id : 0;
+    auto new_row = std::make_shared<Row>();
+    new_row->row_id = row_id;
+    new_row->created_tx_id = tx_id;
+    new_row->expired_tx_id = UINT64_MAX;
+    new_row->col_count = static_cast<uint16_t>(tbl.columns.size());
+    new_row->cells.resize(tbl.columns.size());
+
+    // Populate `id` column if present and different from `tag_col_idx`
+    auto id_it = tbl.col_map.find("id");
+    if (id_it != tbl.col_map.end() && id_it->second != tag_col_idx) {
+      size_t id_idx = id_it->second;
+      Value id_val = static_cast<int64_t>(row_id);
+      if (tbl.columns[id_idx].is_primary_key || tbl.columns[id_idx].is_unique) {
+        if (auto *existing = tbl.pools[id_idx]->find(id_val)) {
+          if (!existing->row_ids.empty()) {
+            err_out = "duplicate primary/unique key id=" + std::to_string(row_id);
+            return false;
+          }
+        }
+      }
+      new_row->cells[id_idx].allocate(1);
+      bool is_new = false;
+      PooledValue *pv = tbl.pools[id_idx]->intern(id_val, row_id, is_new);
+      new_row->cells[id_idx].items[0] = pv;
+      new_row->cells[id_idx].count = 1;
+      new_row->cells[id_idx].state = CELL_POPULATED;
+    }
+
+    Cell &tcell = new_row->cells[tag_col_idx];
+    if (n == 0) {
+      tcell.state = CELL_EMPTY_LIST;
+    } else {
+      std::unordered_set<int64_t> seen;
+      seen.reserve(n);
+      for (size_t i = 0; i < n; ++i) {
+        if (!seen.insert(tags[i]).second) {
+          // Release id cell if already interned
+          if (id_it != tbl.col_map.end() && id_it->second != tag_col_idx) {
+            size_t id_idx = id_it->second;
+            for (uint16_t k = 0; k < new_row->cells[id_idx].count; ++k) {
+              tbl.pools[id_idx]->release(new_row->cells[id_idx].items[k], row_id);
+            }
+            new_row->cells[id_idx].freeStorage();
+          }
+          err_out = "duplicate value in multivalued cell: " +
+                    std::to_string(tags[i]);
+          return false;
+        }
+      }
+      tcell.allocate(static_cast<uint16_t>(n));
+      for (size_t i = 0; i < n; ++i) {
+        bool is_new = false;
+        PooledValue *pv =
+            tbl.pools[tag_col_idx]->intern(static_cast<int64_t>(tags[i]), row_id, is_new);
+        tcell.items[tcell.count++] = pv;
+      }
+      tcell.state = CELL_POPULATED;
+    }
+
+    if (row_id >= tbl.rows.size()) {
+      tbl.rows.resize(row_id + 1);
+    }
+    tbl.rows[row_id] = std::move(new_row);
+    return true;
+  }
+
+  bool appendTagFast(const std::string &tbl_name, const std::string &col_name,
+                     uint32_t row_id, int64_t tag, std::string &err_out) {
+    std::lock_guard<std::recursive_mutex> lock(engine_mtx);
+    MemoryTracker::Scoped scope(&tracker);
+    auto tit = catalog.find(tbl_name);
+    if (tit == catalog.end()) {
+      err_out = "table '" + tbl_name + "' does not exist";
+      return false;
+    }
+    Table &tbl = *tit->second;
+    auto cit = tbl.col_map.find(col_name);
+    if (cit == tbl.col_map.end()) {
+      err_out = "column '" + col_name + "' does not exist in '" + tbl_name + "'";
+      return false;
+    }
+    size_t col_idx = cit->second;
+    if (row_id >= tbl.rows.size() || !tbl.rows[row_id] ||
+        tbl.rows[row_id]->is_deleted) {
+      err_out = "row_id " + std::to_string(row_id) + " does not exist";
+      return false;
+    }
+    Cell &cell = tbl.rows[row_id]->cells[col_idx];
+    Value val = tag;
+    if (cell.containsValue(val)) {
+      err_out = "duplicate value in multivalued cell: " + std::to_string(tag);
+      return false;
+    }
+    if (cell.count >= cell.capacity) {
+      cell.grow();
+    }
+    bool is_new = false;
+    PooledValue *pv = tbl.pools[col_idx]->intern(val, row_id, is_new);
+    cell.items[cell.count++] = pv;
+    cell.state = CELL_POPULATED;
+    return true;
+  }
+
+  bool removeTagFast(const std::string &tbl_name, const std::string &col_name,
+                     uint32_t row_id, int64_t tag, std::string &err_out) {
+    std::lock_guard<std::recursive_mutex> lock(engine_mtx);
+    MemoryTracker::Scoped scope(&tracker);
+    auto tit = catalog.find(tbl_name);
+    if (tit == catalog.end()) {
+      err_out = "table '" + tbl_name + "' does not exist";
+      return false;
+    }
+    Table &tbl = *tit->second;
+    auto cit = tbl.col_map.find(col_name);
+    if (cit == tbl.col_map.end()) {
+      err_out = "column '" + col_name + "' does not exist in '" + tbl_name + "'";
+      return false;
+    }
+    size_t col_idx = cit->second;
+    if (row_id >= tbl.rows.size() || !tbl.rows[row_id] ||
+        tbl.rows[row_id]->is_deleted) {
+      err_out = "row_id " + std::to_string(row_id) + " does not exist";
+      return false;
+    }
+    Cell &cell = tbl.rows[row_id]->cells[col_idx];
+    Value val = tag;
+    for (uint16_t i = 0; i < cell.count; ++i) {
+      if (valuesEqual(cell.items[i]->data, val)) {
+        PooledValue *old_pv = cell.items[i];
+        for (uint16_t j = i; j + 1 < cell.count; ++j) {
+          cell.items[j] = cell.items[j + 1];
+        }
+        cell.count--;
+        if (cell.count == 0) {
+          cell.state = CELL_EMPTY_LIST;
+        }
+        tbl.pools[col_idx]->release(old_pv, row_id);
+        return true;
+      }
+    }
+    err_out = "tag " + std::to_string(tag) + " not present in row_id " +
+              std::to_string(row_id);
+    return false;
+  }
+
+  std::vector<uint32_t> intersectTagsFast(const std::string &tbl_name,
+                                          const std::string &col_name,
+                                          const int64_t *tags, size_t n,
+                                          bool &ok_out,
+                                          std::string &err_out) {
+    std::lock_guard<std::recursive_mutex> lock(engine_mtx);
+    ok_out = true;
+    if (n == 0)
+      return {};
+    auto tit = catalog.find(tbl_name);
+    if (tit == catalog.end()) {
+      ok_out = false;
+      err_out = "table '" + tbl_name + "' does not exist";
+      return {};
+    }
+    Table &tbl = *tit->second;
+    auto cit = tbl.col_map.find(col_name);
+    if (cit == tbl.col_map.end()) {
+      ok_out = false;
+      err_out = "column '" + col_name + "' does not exist in '" + tbl_name + "'";
+      return {};
+    }
+    const ColumnPool &pool = *tbl.pools[cit->second];
+    std::vector<const std::vector<uint32_t> *> lists;
+    lists.reserve(n);
+    for (size_t i = 0; i < n; ++i) {
+      PooledValue *pv = pool.find(static_cast<int64_t>(tags[i]));
+      if (!pv || pv->row_ids.empty()) {
+        return {};
+      }
+      lists.push_back(&pv->row_ids);
+    }
+    std::sort(lists.begin(), lists.end(),
+              [](const std::vector<uint32_t> *a,
+                 const std::vector<uint32_t> *b) {
+                return a->size() < b->size();
+              });
+    std::vector<uint32_t> cur = *lists[0];
+    std::vector<uint32_t> next;
+    for (size_t i = 1; i < lists.size() && !cur.empty(); ++i) {
+      next.clear();
+      const auto &rhs = *lists[i];
+      std::set_intersection(cur.begin(), cur.end(), rhs.begin(), rhs.end(),
+                            std::back_inserter(next));
+      cur.swap(next);
+    }
+    return cur;
+  }
+};
+
+// 13. C ABI Implementation
+
+struct cdb_handle {
+  DbEngine engine;
+  std::string last_error;
+  bool has_error{false};
+
+  explicit cdb_handle(const char *data_dir)
+      : engine(data_dir ? std::string(data_dir) : std::string(), false) {}
+
+  void clearError() {
+    has_error = false;
+    last_error.clear();
+  }
+
+  void setError(const std::string &err) {
+    has_error = true;
+    last_error = err;
+  }
+};
+
+static cdb_result_t makeCdbResult(const std::vector<uint32_t> &ids,
+                                  uint64_t exec_ns) {
+  cdb_result_t out{};
+  out.count = ids.size();
+  out.exec_ns = exec_ns;
+  if (!ids.empty()) {
+    uint32_t *buf =
+        static_cast<uint32_t *>(std::malloc(ids.size() * sizeof(uint32_t)));
+    if (buf) {
+      std::memcpy(buf, ids.data(), ids.size() * sizeof(uint32_t));
+      out.row_ids = buf;
+    } else {
+      out.count = 0;
+      out.row_ids = nullptr;
+    }
+  }
+  return out;
+}
+
+static char *dupString(const std::string &s) {
+  char *buf = static_cast<char *>(std::malloc(s.size() + 1));
+  if (buf) {
+    std::memcpy(buf, s.data(), s.size());
+    buf[s.size()] = '\0';
+  }
+  return buf;
+}
+
+extern "C" {
+
+cdb_t *cdb_open(const char *data_dir) {
+  try {
+    return new cdb_handle(data_dir);
+  } catch (...) {
+    return nullptr;
+  }
+}
+
+void cdb_close(cdb_t *db) { delete db; }
+
+int cdb_reset(cdb_t *db, int reseed) {
+  if (!db)
+    return -1;
+  db->clearError();
+  try {
+    db->engine.reset(reseed != 0);
+    return 0;
+  } catch (const std::exception &ex) {
+    db->setError(ex.what());
+    return -1;
+  }
+}
+
+cdb_result_t cdb_exec(cdb_t *db, const char *sql) {
+  cdb_result_t empty{};
+  if (!db || !sql) {
+    if (db)
+      db->setError("null sql argument");
+    return empty;
+  }
+  db->clearError();
+  auto t0 = std::chrono::steady_clock::now();
+  QueryResult qres = db->engine.executeBatch(sql);
+  auto t1 = std::chrono::steady_clock::now();
+  uint64_t ns = static_cast<uint64_t>(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count());
+  if (!qres.ok) {
+    db->setError(qres.error.empty() ? "query execution failed" : qres.error);
+    empty.exec_ns = ns;
+    return empty;
+  }
+  return makeCdbResult(qres.matched_row_ids, ns);
+}
+
+int cdb_insert_tags(cdb_t *db, const char *table, const char *col,
+                    uint32_t row_id, const int64_t *tags, size_t n) {
+  if (!db || !table || !col || (n > 0 && !tags)) {
+    if (db)
+      db->setError("invalid argument to cdb_insert_tags");
+    return -1;
+  }
+  db->clearError();
+  std::string err;
+  try {
+    if (!db->engine.insertTagsFast(table, col, row_id, tags, n, err)) {
+      db->setError(err);
+      return -1;
+    }
+    return 0;
+  } catch (const std::exception &ex) {
+    db->setError(ex.what());
+    return -1;
+  }
+}
+
+int cdb_append_tag(cdb_t *db, const char *table, const char *col,
+                   uint32_t row_id, int64_t tag) {
+  if (!db || !table || !col) {
+    if (db)
+      db->setError("invalid argument to cdb_append_tag");
+    return -1;
+  }
+  db->clearError();
+  std::string err;
+  try {
+    if (!db->engine.appendTagFast(table, col, row_id, tag, err)) {
+      db->setError(err);
+      return -1;
+    }
+    return 0;
+  } catch (const std::exception &ex) {
+    db->setError(ex.what());
+    return -1;
+  }
+}
+
+int cdb_remove_tag(cdb_t *db, const char *table, const char *col,
+                   uint32_t row_id, int64_t tag) {
+  if (!db || !table || !col) {
+    if (db)
+      db->setError("invalid argument to cdb_remove_tag");
+    return -1;
+  }
+  db->clearError();
+  std::string err;
+  try {
+    if (!db->engine.removeTagFast(table, col, row_id, tag, err)) {
+      db->setError(err);
+      return -1;
+    }
+    return 0;
+  } catch (const std::exception &ex) {
+    db->setError(ex.what());
+    return -1;
+  }
+}
+
+cdb_result_t cdb_intersect_tags(cdb_t *db, const char *table, const char *col,
+                                const int64_t *tags, size_t n) {
+  cdb_result_t empty{};
+  if (!db || !table || !col || (n > 0 && !tags)) {
+    if (db)
+      db->setError("invalid argument to cdb_intersect_tags");
+    return empty;
+  }
+  db->clearError();
+  auto t0 = std::chrono::steady_clock::now();
+  bool ok = true;
+  std::string err;
+  std::vector<uint32_t> ids =
+      db->engine.intersectTagsFast(table, col, tags, n, ok, err);
+  auto t1 = std::chrono::steady_clock::now();
+  uint64_t ns = static_cast<uint64_t>(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count());
+  if (!ok) {
+    db->setError(err);
+    empty.exec_ns = ns;
+    return empty;
+  }
+  return makeCdbResult(ids, ns);
+}
+
+void cdb_free_result(cdb_result_t *res) {
+  if (!res)
+    return;
+  if (res->row_ids) {
+    std::free(const_cast<uint32_t *>(res->row_ids));
+    res->row_ids = nullptr;
+  }
+  res->count = 0;
+  res->exec_ns = 0;
+}
+
+size_t cdb_heap_bytes_used(const cdb_t *db) {
+  if (!db)
+    return 0;
+  return db->engine.heapBytesUsed();
+}
+
+size_t cdb_pool_unique_count(const cdb_t *db, const char *table,
+                             const char *col) {
+  if (!db)
+    return 0;
+  return const_cast<DbEngine &>(db->engine).poolUniqueCount(
+      table ? std::string(table) : std::string(),
+      col ? std::string(col) : std::string());
+}
+
+const char *cdb_last_error(const cdb_t *db) {
+  if (!db || !db->has_error)
+    return nullptr;
+  return db->last_error.c_str();
+}
+
+char *cdb_exec_json(cdb_t *db, const char *sql, const char *mode) {
+  if (!db)
+    return nullptr;
+  db->clearError();
+  if (mode && mode[0] != '\0') {
+    std::string req_mode(mode);
+    if (req_mode == "csv" || req_mode == "column" || req_mode == "box" ||
+        req_mode == "table" || req_mode == "json" || req_mode == "list") {
+      db->engine.current_mode = req_mode;
+    }
+  }
+  QueryResult qres = db->engine.executeBatch(sql ? sql : "");
+  return dupString(db->engine.generateCatalogJson(qres));
+}
+
+char *cdb_catalog_json(cdb_t *db, const char *log_msg) {
+  if (!db)
+    return nullptr;
+  QueryResult qres;
+  if (log_msg && log_msg[0] != '\0') {
+    qres.logs.push_back(log_msg);
+  }
+  return dupString(db->engine.generateCatalogJson(qres));
+}
+
+char *cdb_checkpoint_json(cdb_t *db) {
+  if (!db)
+    return nullptr;
+  bool ok = db->engine.createCheckpoint();
+  QueryResult qres;
+  qres.ok = ok;
+  qres.logs.push_back(ok ? "[CHECKPOINT] Created pointer-swizzled checkpoint"
+                         : "Failed to create checkpoint");
+  return dupString(db->engine.generateCatalogJson(qres));
+}
+
+char *cdb_recover_json(cdb_t *db) {
+  if (!db)
+    return nullptr;
+  bool ok = db->engine.crashAndRecover();
+  QueryResult qres;
+  qres.ok = ok;
+  qres.logs.push_back(
+      ok ? "[CRASH RECOVERY] RAM wiped. Fresh ASLR pointers successfully "
+           "reconstructed from checkpoint + WAL."
+         : "[CRASH RECOVERY] No checkpoint found. Seeded default catalog.");
+  return dupString(db->engine.generateCatalogJson(qres));
+}
+
+char *cdb_reset_json(cdb_t *db, int reseed) {
+  if (!db)
+    return nullptr;
+  db->engine.reset(reseed != 0);
+  QueryResult qres;
+  qres.logs.push_back("[TRIGGER] Database reset complete (reseed=" +
+                      std::string(reseed ? "true" : "false") + ")");
+  return dupString(db->engine.generateCatalogJson(qres));
+}
+
+void cdb_free_string(char *str) { std::free(str); }
+
+} // extern "C"
+

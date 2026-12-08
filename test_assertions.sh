@@ -23,7 +23,7 @@ run_sql() {
     fi
 }
 
-curl -s -X POST "$URL/reset" > /dev/null
+curl -s -X POST "$URL/reset?clean=1" > /dev/null
 
 # Valid operations (expect True)
 run_sql 'CREATE TABLE depts (id INT PRIMARY KEY, name STRING UNIQUE NOT NULL);' "True"
