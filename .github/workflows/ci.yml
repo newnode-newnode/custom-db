@@ -1,0 +1,52 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build-and-test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install system dependencies (Ubuntu)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libsqlite3-dev
+
+      - name: Build engine, shared library, and sanitizers
+        run: make all shared asan tsan
+
+      - name: Run C ABI tests (ASan + UBSan)
+        run: |
+          if [ "${{ runner.os }}" = "Linux" ]; then
+            ASAN_OPTIONS=detect_leaks=1 ./test_c_abi
+          else
+            ./test_c_abi
+          fi
+
+      - name: Run ThreadSanitizer concurrency stress suite
+        run: ./test_concurrency
+
+      - name: Run HTTP engine assertions
+        run: |
+          ./db_engine 8080 >/tmp/cdb_ci.log 2>&1 &
+          SRV_PID=$!
+          sleep 0.5
+          ./test_assertions.sh
+          RC=$?
+          kill $SRV_PID 2>/dev/null || true
+          wait $SRV_PID 2>/dev/null || true
+          exit $RC
+
+      - name: Run Python SDK tests
+        run: python3 sdk/python/test_sdk.py

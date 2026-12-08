@@ -28,8 +28,10 @@ def _find_library() -> str:
 
     ext = "dylib" if sys.platform == "darwin" else "so"
     lib_name = f"libcustomdb.{ext}"
-    repo_root = Path(__file__).resolve().parents[2]
+    pkg_dir = Path(__file__).resolve().parent
+    repo_root = pkg_dir.parent.parent
     candidates = [
+        pkg_dir / lib_name,
         repo_root / lib_name,
         Path.cwd() / lib_name,
     ]

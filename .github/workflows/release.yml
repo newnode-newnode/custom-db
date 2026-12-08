@@ -1,0 +1,85 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+jobs:
+  build-and-package:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            lib_name: libcustomdb.so
+            bin_suffix: linux-x86_64
+          - os: macos-latest
+            lib_name: libcustomdb.dylib
+            bin_suffix: macos-arm64
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Build engine and shared library
+        run: make all shared
+
+      - name: Build Python wheel
+        run: |
+          cp ${{ matrix.lib_name }} sdk/python/
+          mkdir -p dist
+          CUSTOMDB_ROOT="$PWD" python3 -m pip wheel ./sdk/python --no-deps -w dist/
+          cp db_engine dist/db_engine-${{ matrix.bin_suffix }}
+          cp ${{ matrix.lib_name }} dist/${{ matrix.lib_name }}
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.bin_suffix }}
+          path: dist/*
+
+  release:
+    needs: build-and-package
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/*
+          generate_release_notes: true
+
+  publish-pypi:
+    needs: build-and-package
+    if: vars.ENABLE_PYPI == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+
+    steps:
+      - name: Download wheel artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: wheels
+          merge-multiple: true
+
+      - name: Publish wheels to PyPI
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: wheels/
+          skip-existing: true
