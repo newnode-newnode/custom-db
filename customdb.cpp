@@ -491,6 +491,23 @@ public:
     memory_wal_frames.clear();
   }
 
+  static bool writeAll(int fd, const void *buf, size_t len) {
+    const uint8_t *p = static_cast<const uint8_t *>(buf);
+    size_t written = 0;
+    while (written < len) {
+      ssize_t n = ::write(fd, p + written, len - written);
+      if (n < 0) {
+        if (errno == EINTR)
+          continue;
+        return false;
+      }
+      if (n == 0)
+        return false;
+      written += static_cast<size_t>(n);
+    }
+    return true;
+  }
+
   uint64_t appendFrame(WalOpType op, uint64_t tx_id, const std::string &payload,
                        bool sync = false) {
     std::lock_guard<std::mutex> lock(wal_mtx);
@@ -506,11 +523,11 @@ public:
     hdr.tx_id = tx_id;
 
     if (wal_fd >= 0) {
-      write(wal_fd, &hdr, sizeof(hdr));
-      if (!payload.empty()) {
-        write(wal_fd, payload.data(), payload.size());
+      bool ok = writeAll(wal_fd, &hdr, sizeof(hdr));
+      if (ok && !payload.empty()) {
+        ok = writeAll(wal_fd, payload.data(), payload.size());
       }
-      if (sync) {
+      if (ok && sync) {
         fsync(wal_fd);
       }
     }
@@ -3958,7 +3975,8 @@ public:
     std::vector<Value> vals;
     vals.reserve(n);
     for (size_t i = 0; i < n; ++i) {
-      vals.push_back(static_cast<int64_t>(tags[i]));
+      vals.emplace_back(std::in_place_type<int64_t>,
+                        static_cast<int64_t>(tags[i]));
     }
     return tbl.pools[cit->second]->intersectValues(vals);
   }
@@ -4154,7 +4172,8 @@ public:
     std::vector<Value> vals;
     vals.reserve(n);
     for (size_t i = 0; i < n; ++i) {
-      vals.emplace_back(std::string(tags[i] ? tags[i] : ""));
+      vals.emplace_back(std::in_place_type<std::string>,
+                        tags[i] ? tags[i] : "");
     }
     return tbl.pools[cit->second]->intersectValues(vals);
   }
