@@ -98,6 +98,14 @@ int cdb_insert_tags(cdb_t *db, const char *table, const char *col,
                     uint32_t row_id, const int64_t *tags, size_t n);
 
 /**
+ * Same as `cdb_insert_tags`, with an optional parallel array `metas[0..n-1]`
+ * of 64-bit inline EdgeSlot metadata values (pass NULL for 0 metadata).
+ */
+int cdb_insert_tags_meta(cdb_t *db, const char *table, const char *col,
+                         uint32_t row_id, const int64_t *tags,
+                         const uint64_t *metas, size_t n);
+
+/**
  * Append a single `tag` to cell `(row_id, col)` using Copy-on-Write pointer
  * array growth and intra-cell duplicate checking.
  *
@@ -105,6 +113,12 @@ int cdb_insert_tags(cdb_t *db, const char *table, const char *col,
  */
 int cdb_append_tag(cdb_t *db, const char *table, const char *col,
                    uint32_t row_id, int64_t tag);
+
+/**
+ * Same as `cdb_append_tag`, attaching 64-bit inline `meta` on the EdgeSlot.
+ */
+int cdb_append_tag_meta(cdb_t *db, const char *table, const char *col,
+                        uint32_t row_id, int64_t tag, uint64_t meta);
 
 /**
  * Remove a single `tag` from cell `(row_id, col)`, decrementing `ref_count`

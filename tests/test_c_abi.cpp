@@ -40,9 +40,10 @@ int main() {
   assert(cdb_heap_bytes_used(db1) == 0);
   assert(cdb_heap_bytes_used(db2) == 0);
 
-  // 2. SQL execution: CREATE TABLE, INSERT, UPDATE APPEND/REMOVE, SELECT CONTAINS
-  assert_exec_ok(
-      db1, "CREATE TABLE items (id INT PRIMARY KEY, tags MULTI INT);");
+  // 2. SQL execution: CREATE TABLE, INSERT, UPDATE APPEND/REMOVE, SELECT
+  // CONTAINS
+  assert_exec_ok(db1,
+                 "CREATE TABLE items (id INT PRIMARY KEY, tags MULTI INT);");
   assert_exec_ok(db1, "INSERT INTO items VALUES (1, [10, 20, 30]);");
   assert_exec_ok(db1, "INSERT INTO items VALUES (2, [20, 30, 40]);");
 
@@ -72,8 +73,8 @@ int main() {
   cdb_free_result(&sel);
 
   // 4. Native fast-path C ABI on db2
-  assert_exec_ok(
-      db2, "CREATE TABLE docs (id INT PRIMARY KEY, tags MULTI INT);");
+  assert_exec_ok(db2,
+                 "CREATE TABLE docs (id INT PRIMARY KEY, tags MULTI INT);");
   int64_t t0[] = {100, 200, 300};
   int64_t t1[] = {200, 300, 400};
   int64_t t2[] = {300, 500};
@@ -122,8 +123,8 @@ int main() {
   std::string dir3 = "/tmp/cdb_test_3_" + std::to_string(getpid());
   cdb_t *db3 = cdb_open(dir3.c_str());
   assert(db3 != nullptr);
-  assert_exec_ok(
-      db3, "CREATE TABLE bench (id INT PRIMARY KEY, tags MULTI INT);");
+  assert_exec_ok(db3,
+                 "CREATE TABLE bench (id INT PRIMARY KEY, tags MULTI INT);");
 
   constexpr uint32_t N_ROWS = 100000;
   std::vector<std::vector<int64_t>> ground_truth(N_ROWS);
@@ -190,10 +191,10 @@ int main() {
 
   // Verify SQL WHERE ... CONTAINS ... AND ... CONTAINS ...
   cdb_result_t sql_res{};
-  assert_exec_ok(
-      db3,
-      "SELECT * FROM bench WHERE tags CONTAINS 1 AND tags CONTAINS 2 AND tags CONTAINS 999;",
-      &sql_res);
+  assert_exec_ok(db3,
+                 "SELECT * FROM bench WHERE tags CONTAINS 1 AND tags CONTAINS "
+                 "2 AND tags CONTAINS 999;",
+                 &sql_res);
   {
     auto expected3 = brute_intersect({1, 2, 999});
     assert(sql_res.count == expected3.size());
@@ -217,6 +218,66 @@ int main() {
             << " us" << std::endl;
 
   cdb_close(db3);
+
+  // 7. EdgeSlot Metadata, SBO (>4 spill), Deduplication, & Corrupt-WAL .recover
+  std::string dir4 = "/tmp/cdb_test_4_" + std::to_string(getpid());
+  cdb_t *db4 = cdb_open(dir4.c_str());
+  assert(db4 != nullptr);
+
+  assert_exec_ok(
+      db4, "CREATE TABLE articles (id INT PRIMARY KEY, tags MULTI STRING);");
+  assert_exec_ok(db4, "INSERT INTO articles VALUES (1, []);");
+  assert_exec_ok(db4, "INSERT INTO articles VALUES (2, []);");
+  assert_exec_ok(
+      db4, "UPDATE articles SET tags APPEND \"ai\" META 100 WHERE id = 1;");
+  assert_exec_ok(
+      db4, "UPDATE articles SET tags APPEND \"ai\" META 250 WHERE id = 2;");
+
+  // (a) Different meta values still share ONE PooledValue("ai") node
+  assert(cdb_pool_unique_count(db4, "articles", "tags") == 1);
+
+  // Also test SBO (>4 items -> heap spill) + cdb_insert_tags_meta
+  assert_exec_ok(
+      db4, "CREATE TABLE metrics (id INT PRIMARY KEY, tags MULTI INT);");
+  int64_t sbo_tags[6] = {10, 20, 30, 40, 50, 60};
+  uint64_t sbo_metas[6] = {1, 2, 3, 4, 5, 6};
+  assert(cdb_insert_tags_meta(db4, "metrics", "tags", 0, sbo_tags, sbo_metas,
+                              6) == 0);
+  assert(cdb_append_tag_meta(db4, "metrics", "tags", 0, 70, 7) == 0);
+  assert(cdb_pool_unique_count(db4, "metrics", "tags") == 7);
+
+  // (b) META filtering accuracy
+  cdb_result_t mres{};
+  assert_exec_ok(
+      db4, "SELECT * FROM articles WHERE tags CONTAINS \"ai\" META >= 200;",
+      &mres);
+  assert(mres.count == 1 && mres.row_ids[0] == 1); // RowID 1 is id=2
+  cdb_free_result(&mres);
+
+  assert_exec_ok(
+      db4, "SELECT * FROM articles WHERE tags CONTAINS \"ai\" META = 100;",
+      &mres);
+  assert(mres.count == 1 && mres.row_ids[0] == 0); // RowID 0 is id=1
+  cdb_free_result(&mres);
+
+  // (c) Checkpoint, corrupt/truncate trailing WAL frame, and .recover
+  assert_exec_ok(db4, ".checkpoint");
+  {
+    std::string wal_file = dir4 + "/db.wal";
+    FILE *wf = std::fopen(wal_file.c_str(), "ab");
+    assert(wf != nullptr);
+    const char corrupt_tail[] = "\xDE\xAD\xBE\xEF\x01\x02\x03";
+    std::fwrite(corrupt_tail, 1, sizeof(corrupt_tail) - 1, wf);
+    std::fclose(wf);
+  }
+  assert_exec_ok(db4, ".recover");
+  assert_exec_ok(
+      db4, "SELECT * FROM articles WHERE tags CONTAINS \"ai\" META >= 200;",
+      &mres);
+  assert(mres.count == 1 && mres.row_ids[0] == 1);
+  cdb_free_result(&mres);
+
+  cdb_close(db4);
 
   std::cout << "All C ABI tests passed!" << std::endl;
   return 0;
