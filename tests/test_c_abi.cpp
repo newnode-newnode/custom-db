@@ -1,11 +1,15 @@
 #include "customdb.h"
 
+#include <algorithm>
 #include <cassert>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <random>
 #include <unistd.h>
+#include <unordered_set>
 #include <vector>
 
 static void assert_exec_ok(cdb_t *db, const char *sql,
@@ -113,6 +117,106 @@ int main() {
   // 5. Close both instances
   cdb_close(db1);
   cdb_close(db2);
+
+  // 6. SQL AND CONTAINS + 100,000-row Galloping Intersection Accuracy & Speed
+  std::string dir3 = "/tmp/cdb_test_3_" + std::to_string(getpid());
+  cdb_t *db3 = cdb_open(dir3.c_str());
+  assert(db3 != nullptr);
+  assert_exec_ok(
+      db3, "CREATE TABLE bench (id INT PRIMARY KEY, tags MULTI INT);");
+
+  constexpr uint32_t N_ROWS = 100000;
+  std::vector<std::vector<int64_t>> ground_truth(N_ROWS);
+  std::mt19937_64 rng(42);
+
+  for (uint32_t r = 0; r < N_ROWS; ++r) {
+    std::vector<int64_t> row_tags;
+    row_tags.reserve(6);
+    if (r % 2 == 0)
+      row_tags.push_back(1); // 50%
+    if (r % 3 == 0)
+      row_tags.push_back(2); // 33%
+    if (r % 5 == 0)
+      row_tags.push_back(3); // 20%
+    if (r % 10 == 0)
+      row_tags.push_back(4); // 10%
+    if (r % 50 == 0)
+      row_tags.push_back(5); // 2%
+    if (r % 500 == 0)
+      row_tags.push_back(999); // 0.2% (200 rows)
+    // Add 1 pseudo-random tag in [1000, 1999]
+    row_tags.push_back(1000 + static_cast<int64_t>(rng() % 1000));
+
+    ground_truth[r] = row_tags;
+    assert(cdb_insert_tags(db3, "bench", "tags", r, row_tags.data(),
+                           row_tags.size()) == 0);
+  }
+
+  auto brute_intersect = [&](const std::vector<int64_t> &q) {
+    std::vector<uint32_t> expected;
+    for (uint32_t r = 0; r < N_ROWS; ++r) {
+      bool ok = true;
+      for (int64_t t : q) {
+        if (std::find(ground_truth[r].begin(), ground_truth[r].end(), t) ==
+            ground_truth[r].end()) {
+          ok = false;
+          break;
+        }
+      }
+      if (ok)
+        expected.push_back(r);
+    }
+    return expected;
+  };
+
+  auto verify_query = [&](const std::vector<int64_t> &q) {
+    std::vector<uint32_t> expected = brute_intersect(q);
+    cdb_result_t res =
+        cdb_intersect_tags(db3, "bench", "tags", q.data(), q.size());
+    assert(cdb_last_error(db3) == nullptr);
+    assert(res.count == expected.size());
+    for (size_t i = 0; i < res.count; ++i) {
+      assert(res.row_ids[i] == expected[i]);
+    }
+    cdb_free_result(&res);
+  };
+
+  // Verify 1-, 2-, 3-, and 5-tag intersections against brute-force
+  verify_query({999});
+  verify_query({1, 999});
+  verify_query({1, 2, 999});
+  verify_query({1, 2, 3, 4, 5});
+  verify_query({1, 2, 5, 999, 1042});
+
+  // Verify SQL WHERE ... CONTAINS ... AND ... CONTAINS ...
+  cdb_result_t sql_res{};
+  assert_exec_ok(
+      db3,
+      "SELECT * FROM bench WHERE tags CONTAINS 1 AND tags CONTAINS 2 AND tags CONTAINS 999;",
+      &sql_res);
+  {
+    auto expected3 = brute_intersect({1, 2, 999});
+    assert(sql_res.count == expected3.size());
+    for (size_t i = 0; i < sql_res.count; ++i) {
+      assert(sql_res.row_ids[i] == expected3[i]);
+    }
+  }
+  cdb_free_result(&sql_res);
+
+  // Benchmark average 3-way intersection latency over 200 iterations
+  int64_t bench_q[3] = {1, 2, 999};
+  constexpr int ITERS = 200;
+  uint64_t total_ns = 0;
+  for (int it = 0; it < ITERS; ++it) {
+    cdb_result_t r = cdb_intersect_tags(db3, "bench", "tags", bench_q, 3);
+    total_ns += r.exec_ns;
+    cdb_free_result(&r);
+  }
+  double avg_us = static_cast<double>(total_ns) / (ITERS * 1000.0);
+  std::cout << "100K-row 3-way galloping intersection avg latency: " << avg_us
+            << " us" << std::endl;
+
+  cdb_close(db3);
 
   std::cout << "All C ABI tests passed!" << std::endl;
   return 0;

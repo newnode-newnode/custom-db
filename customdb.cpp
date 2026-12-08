@@ -604,6 +604,77 @@ public:
   }
 };
 
+// Smallest-list-first galloping intersection over strictly ascending uint32_t
+// posting lists with monotonic per-list cursors.
+inline std::vector<uint32_t>
+gallopIntersectLists(std::vector<const std::vector<uint32_t> *> &lists) {
+  if (lists.empty())
+    return {};
+  std::sort(lists.begin(), lists.end(),
+            [](const std::vector<uint32_t> *a,
+               const std::vector<uint32_t> *b) {
+              return a->size() < b->size();
+            });
+  if (lists[0]->empty())
+    return {};
+  if (lists.size() == 1)
+    return *lists[0];
+
+  const std::vector<uint32_t> &base = *lists[0];
+  std::vector<size_t> cursors(lists.size(), 0);
+  std::vector<uint32_t> result;
+  result.reserve(base.size());
+
+  for (uint32_t target : base) {
+    bool all_matched = true;
+    bool exhausted = false;
+    for (size_t k = 1; k < lists.size(); ++k) {
+      const std::vector<uint32_t> &L = *lists[k];
+      size_t &cur = cursors[k];
+      const size_t n = L.size();
+      if (cur >= n) {
+        all_matched = false;
+        exhausted = true;
+        break;
+      }
+      if (L[cur] == target) {
+        ++cur;
+        continue;
+      }
+      if (L[cur] > target) {
+        all_matched = false;
+        break;
+      }
+      // Exponential gallop: step = 1, 2, 4, 8, ...
+      size_t step = 1;
+      while (cur + step < n && L[cur + step] < target) {
+        cur += step;
+        step <<= 1;
+      }
+      size_t hi = std::min(n, cur + step + 1);
+      auto it = std::lower_bound(L.begin() + static_cast<std::ptrdiff_t>(cur),
+                                 L.begin() + static_cast<std::ptrdiff_t>(hi),
+                                 target);
+      cur = static_cast<size_t>(it - L.begin());
+      if (cur < n && L[cur] == target) {
+        ++cur;
+      } else {
+        all_matched = false;
+        if (cur >= n)
+          exhausted = true;
+        break;
+      }
+    }
+    if (all_matched) {
+      result.push_back(target);
+    }
+    if (exhausted) {
+      break;
+    }
+  }
+  return result;
+}
+
 // 8. Row Structure with MVCC & Schema Evolution
 
 struct Row {
@@ -2213,48 +2284,58 @@ public:
     }
     Table &table = *it->second;
 
-    // Parse optional WHERE
-    std::string where_col;
-    std::string where_op = "=";
-    Value where_val;
-    bool is_where_null = false;
-    bool has_where = false;
+    // Parse optional WHERE (supports single predicate or AND-chained predicates)
+    struct WherePred {
+      std::string col;
+      std::string op{"="};
+      Value val;
+      bool is_null{false};
+    };
+    std::vector<WherePred> where_preds;
 
     if (pos < tokens.size() && toUpper(tokens[pos].text) == "WHERE") {
       pos++;
-      has_where = true;
-      if (pos >= tokens.size() || tokens[pos].type != TokenType::IDENT) {
-        res.ok = false;
-        res.error = "Expected column name in WHERE";
-        return res;
-      }
-      where_col = tokens[pos].text;
-      pos++;
-
-      if (pos < tokens.size() && toUpper(tokens[pos].text) == "CONTAINS") {
-        where_op = "CONTAINS";
-        pos++;
-      } else if (pos < tokens.size() && toUpper(tokens[pos].text) == "IS") {
-        pos++;
-        if (pos < tokens.size() && toUpper(tokens[pos].text) == "NULL") {
-          where_op = "IS_NULL";
-          is_where_null = true;
-          pos++;
-        } else if (pos + 1 < tokens.size() &&
-                   toUpper(tokens[pos].text) == "NOT" &&
-                   toUpper(tokens[pos + 1].text) == "NULL") {
-          where_op = "IS_NOT_NULL";
-          pos += 2;
+      while (true) {
+        if (pos >= tokens.size() || tokens[pos].type != TokenType::IDENT) {
+          res.ok = false;
+          res.error = "Expected column name in WHERE";
+          return res;
         }
-      } else if (pos < tokens.size() &&
-                 tokens[pos].type == TokenType::OPERATOR) {
-        where_op = tokens[pos].text;
+        WherePred wp;
+        wp.col = tokens[pos].text;
         pos++;
-      }
 
-      if (!is_where_null && where_op != "IS_NOT_NULL" && pos < tokens.size()) {
-        parseValueToken(tokens[pos], where_val);
-        pos++;
+        if (pos < tokens.size() && toUpper(tokens[pos].text) == "CONTAINS") {
+          wp.op = "CONTAINS";
+          pos++;
+        } else if (pos < tokens.size() && toUpper(tokens[pos].text) == "IS") {
+          pos++;
+          if (pos < tokens.size() && toUpper(tokens[pos].text) == "NULL") {
+            wp.op = "IS_NULL";
+            wp.is_null = true;
+            pos++;
+          } else if (pos + 1 < tokens.size() &&
+                     toUpper(tokens[pos].text) == "NOT" &&
+                     toUpper(tokens[pos + 1].text) == "NULL") {
+            wp.op = "IS_NOT_NULL";
+            pos += 2;
+          }
+        } else if (pos < tokens.size() &&
+                   tokens[pos].type == TokenType::OPERATOR) {
+          wp.op = tokens[pos].text;
+          pos++;
+        }
+
+        if (!wp.is_null && wp.op != "IS_NOT_NULL" && pos < tokens.size()) {
+          parseValueToken(tokens[pos], wp.val);
+          pos++;
+        }
+        where_preds.push_back(std::move(wp));
+        if (pos < tokens.size() && toUpper(tokens[pos].text) == "AND") {
+          pos++;
+          continue;
+        }
+        break;
       }
     }
     if (pos < tokens.size() && tokens[pos].type == TokenType::SEMICOLON)
@@ -2262,38 +2343,78 @@ public:
 
     // Inverted index and ordered range index acceleration
     std::vector<uint32_t> matched_row_ids;
-    if (has_where) {
-      auto col_it = table.col_map.find(where_col);
-      if (col_it != table.col_map.end()) {
-        size_t col_idx = col_it->second;
-        if (where_op == "CONTAINS" || where_op == "=") {
-          PooledValue *pv = table.pools[col_idx]->find(where_val);
-          if (pv) {
-            matched_row_ids = pv->row_ids;
-            res.logs.push_back("[INDEX HIT] Accelerated " + where_op +
-                               " query via inverted index row_ids (size=" +
-                               std::to_string(matched_row_ids.size()) + ")");
+    if (!where_preds.empty()) {
+      bool all_hash_eq = true;
+      for (const auto &wp : where_preds) {
+        if (wp.op != "CONTAINS" && wp.op != "=") {
+          all_hash_eq = false;
+          break;
+        }
+      }
+      if (all_hash_eq) {
+        std::vector<const std::vector<uint32_t> *> lists;
+        lists.reserve(where_preds.size());
+        bool short_circuit_empty = false;
+        for (const auto &wp : where_preds) {
+          auto col_it = table.col_map.find(wp.col);
+          if (col_it == table.col_map.end()) {
+            short_circuit_empty = true;
+            break;
           }
-        } else if (where_op == ">" || where_op == ">=" || where_op == "<" ||
-                   where_op == "<=") {
-          matched_row_ids =
-              table.pools[col_idx]->findRange(where_op, where_val);
-          res.logs.push_back("[INDEX HIT] Accelerated range query via ordered "
-                             "index upper/lower_bound (size=" +
+          PooledValue *pv = table.pools[col_it->second]->find(wp.val);
+          if (!pv || pv->row_ids.empty()) {
+            short_circuit_empty = true;
+            break;
+          }
+          lists.push_back(&pv->row_ids);
+        }
+        if (!short_circuit_empty) {
+          matched_row_ids = gallopIntersectLists(lists);
+          res.logs.push_back("[INDEX HIT] Accelerated " +
+                             std::to_string(where_preds.size()) +
+                             "-way query via galloping intersection (size=" +
                              std::to_string(matched_row_ids.size()) + ")");
-        } else if (where_op == "IS_NULL") {
-          for (const auto &r : table.rows) {
-            if (r && !r->is_deleted && col_idx < r->cells.size() &&
-                r->cells[col_idx].state == CELL_NULL) {
-              matched_row_ids.push_back(r->row_id);
+        }
+      } else {
+        bool first_pred = true;
+        for (const auto &wp : where_preds) {
+          std::vector<uint32_t> pred_ids;
+          auto col_it = table.col_map.find(wp.col);
+          if (col_it != table.col_map.end()) {
+            size_t col_idx = col_it->second;
+            if (wp.op == "CONTAINS" || wp.op == "=") {
+              PooledValue *pv = table.pools[col_idx]->find(wp.val);
+              if (pv)
+                pred_ids = pv->row_ids;
+            } else if (wp.op == ">" || wp.op == ">=" || wp.op == "<" ||
+                       wp.op == "<=") {
+              pred_ids = table.pools[col_idx]->findRange(wp.op, wp.val);
+              std::sort(pred_ids.begin(), pred_ids.end());
+            } else if (wp.op == "IS_NULL") {
+              for (const auto &r : table.rows) {
+                if (r && !r->is_deleted && col_idx < r->cells.size() &&
+                    r->cells[col_idx].state == CELL_NULL) {
+                  pred_ids.push_back(r->row_id);
+                }
+              }
+            } else if (wp.op == "IS_NOT_NULL") {
+              for (const auto &r : table.rows) {
+                if (r && !r->is_deleted && col_idx < r->cells.size() &&
+                    r->cells[col_idx].state != CELL_NULL) {
+                  pred_ids.push_back(r->row_id);
+                }
+              }
             }
           }
-        } else if (where_op == "IS_NOT_NULL") {
-          for (const auto &r : table.rows) {
-            if (r && !r->is_deleted && col_idx < r->cells.size() &&
-                r->cells[col_idx].state != CELL_NULL) {
-              matched_row_ids.push_back(r->row_id);
-            }
+          if (first_pred) {
+            matched_row_ids = std::move(pred_ids);
+            first_pred = false;
+          } else {
+            std::vector<uint32_t> tmp;
+            std::set_intersection(matched_row_ids.begin(),
+                                  matched_row_ids.end(), pred_ids.begin(),
+                                  pred_ids.end(), std::back_inserter(tmp));
+            matched_row_ids.swap(tmp);
           }
         }
       }
@@ -3344,21 +3465,7 @@ public:
       }
       lists.push_back(&pv->row_ids);
     }
-    std::sort(lists.begin(), lists.end(),
-              [](const std::vector<uint32_t> *a,
-                 const std::vector<uint32_t> *b) {
-                return a->size() < b->size();
-              });
-    std::vector<uint32_t> cur = *lists[0];
-    std::vector<uint32_t> next;
-    for (size_t i = 1; i < lists.size() && !cur.empty(); ++i) {
-      next.clear();
-      const auto &rhs = *lists[i];
-      std::set_intersection(cur.begin(), cur.end(), rhs.begin(), rhs.end(),
-                            std::back_inserter(next));
-      cur.swap(next);
-    }
-    return cur;
+    return gallopIntersectLists(lists);
   }
 };
 
