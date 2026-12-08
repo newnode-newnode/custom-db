@@ -140,6 +140,25 @@ cdb_result_t cdb_intersect_tags(cdb_t *db, const char *table, const char *col,
                                 const int64_t *tags, size_t n);
 
 /**
+ * String-tag fast-path variants for MULTI STRING columns.
+ * `tags[0..n-1]` and `metas[0..n-1]` (optional, pass NULL for 0) are borrowed
+ * for the duration of the call.
+ */
+int cdb_insert_str_tags_meta(cdb_t *db, const char *table, const char *col,
+                             uint32_t row_id, const char *const *tags,
+                             const uint64_t *metas, size_t n);
+
+int cdb_append_str_tag_meta(cdb_t *db, const char *table, const char *col,
+                            uint32_t row_id, const char *tag, uint64_t meta);
+
+int cdb_remove_str_tag(cdb_t *db, const char *table, const char *col,
+                       uint32_t row_id, const char *tag);
+
+cdb_result_t cdb_intersect_str_tags(cdb_t *db, const char *table,
+                                    const char *col, const char *const *tags,
+                                    size_t n);
+
+/**
  * Free any buffer owned by `res` and reset its fields to 0 / NULL.
  * Safe to call with NULL or an already-freed `cdb_result_t`.
  */

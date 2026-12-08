@@ -649,7 +649,7 @@ public:
   std::atomic<uint32_t> next_value_id{1};
 
   static size_t shardIndex(const Value &val) {
-    return std::hash<std::string>{}(valueToString(val)) & 63U;
+    return ValueHash{}(val) & 63U;
   }
 
   ~ColumnPool() { clear(); }
@@ -740,35 +740,75 @@ public:
   }
 
   // Concurrent multi-tag galloping intersection with ascending shard shared_locks
-  std::vector<uint32_t> intersectValues(const std::vector<Value> &vals) const {
-    if (vals.empty())
+  std::vector<uint32_t> intersectValues(const Value *vals, size_t n) const {
+    if (n == 0 || !vals)
       return {};
-    std::vector<size_t> shard_ids;
-    shard_ids.reserve(vals.size());
-    for (const auto &v : vals) {
-      shard_ids.push_back(shardIndex(v));
+    std::array<size_t, 16> stack_shards{};
+    std::vector<size_t> heap_shards;
+    size_t *shard_ids = stack_shards.data();
+    if (n > stack_shards.size()) {
+      heap_shards.resize(n);
+      shard_ids = heap_shards.data();
     }
-    std::sort(shard_ids.begin(), shard_ids.end());
-    shard_ids.erase(std::unique(shard_ids.begin(), shard_ids.end()),
-                    shard_ids.end());
+    for (size_t i = 0; i < n; ++i) {
+      shard_ids[i] = shardIndex(vals[i]);
+    }
+    std::sort(shard_ids, shard_ids + n);
+    size_t unique_shards =
+        static_cast<size_t>(std::unique(shard_ids, shard_ids + n) - shard_ids);
+
+    // Fast path for <= 16 unique shards: lock on stack without heap vector
+    if (unique_shards <= 16 && n <= 16) {
+      struct LockGuardArr {
+        std::shared_mutex *mtxs[16]{};
+        size_t count{0};
+        ~LockGuardArr() {
+          for (size_t i = count; i > 0; --i) {
+            mtxs[i - 1]->unlock_shared();
+          }
+        }
+      } guard;
+      for (size_t i = 0; i < unique_shards; ++i) {
+        std::shared_mutex *m = const_cast<std::shared_mutex *>(&shards[shard_ids[i]].mtx);
+        m->lock_shared();
+        guard.mtxs[guard.count++] = m;
+      }
+
+      std::array<const std::vector<uint32_t> *, 16> stack_lists{};
+      for (size_t i = 0; i < n; ++i) {
+        const Shard &shard = shards[shardIndex(vals[i])];
+        auto it = shard.hash_index.find(vals[i]);
+        if (it == shard.hash_index.end() || it->second->row_ids.empty()) {
+          return {};
+        }
+        stack_lists[i] = &it->second->row_ids;
+      }
+      std::vector<const std::vector<uint32_t> *> lists(
+          stack_lists.begin(), stack_lists.begin() + static_cast<std::ptrdiff_t>(n));
+      return gallopIntersectLists(lists);
+    }
 
     std::vector<std::shared_lock<std::shared_mutex>> locks;
-    locks.reserve(shard_ids.size());
-    for (size_t s : shard_ids) {
-      locks.emplace_back(shards[s].mtx);
+    locks.reserve(unique_shards);
+    for (size_t i = 0; i < unique_shards; ++i) {
+      locks.emplace_back(shards[shard_ids[i]].mtx);
     }
 
     std::vector<const std::vector<uint32_t> *> lists;
-    lists.reserve(vals.size());
-    for (const auto &v : vals) {
-      const Shard &shard = shards[shardIndex(v)];
-      auto it = shard.hash_index.find(v);
+    lists.reserve(n);
+    for (size_t i = 0; i < n; ++i) {
+      const Shard &shard = shards[shardIndex(vals[i])];
+      auto it = shard.hash_index.find(vals[i]);
       if (it == shard.hash_index.end() || it->second->row_ids.empty()) {
         return {};
       }
       lists.push_back(&it->second->row_ids);
     }
     return gallopIntersectLists(lists);
+  }
+
+  std::vector<uint32_t> intersectValues(const std::vector<Value> &vals) const {
+    return intersectValues(vals.data(), vals.size());
   }
 
   size_t totalUniqueCount() const {
@@ -852,9 +892,15 @@ gallopIntersectLists(std::vector<const std::vector<uint32_t> *> &lists) {
     return *lists[0];
 
   const std::vector<uint32_t> &base = *lists[0];
-  std::vector<size_t> cursors(lists.size(), 0);
+  std::array<size_t, 16> stack_cursors{};
+  std::vector<size_t> heap_cursors;
+  size_t *cursors = stack_cursors.data();
+  if (lists.size() > stack_cursors.size()) {
+    heap_cursors.assign(lists.size(), 0);
+    cursors = heap_cursors.data();
+  }
   std::vector<uint32_t> result;
-  result.reserve(base.size());
+  result.reserve(std::min<size_t>(base.size(), 256));
 
   for (uint32_t target : base) {
     bool all_matched = true;
@@ -3888,6 +3934,202 @@ public:
     }
     return tbl.pools[cit->second]->intersectValues(vals);
   }
+
+  bool insertStrTagsFast(const std::string &tbl_name,
+                         const std::string &col_name, uint32_t row_id,
+                         const char *const *tags, const uint64_t *metas,
+                         size_t n, std::string &err_out) {
+    std::shared_lock<std::shared_mutex> lock(catalog_mtx);
+    MemoryTracker::Scoped scope(&tracker);
+    auto tit = catalog.find(tbl_name);
+    if (tit == catalog.end()) {
+      err_out = "table '" + tbl_name + "' does not exist";
+      return false;
+    }
+    Table &tbl = *tit->second;
+    auto cit = tbl.col_map.find(col_name);
+    if (cit == tbl.col_map.end()) {
+      err_out = "column '" + col_name + "' does not exist in '" + tbl_name + "'";
+      return false;
+    }
+    size_t tag_col_idx = cit->second;
+    if (!tbl.columns[tag_col_idx].is_multi) {
+      err_out = "column '" + col_name + "' is not MULTI";
+      return false;
+    }
+
+    uint64_t tx_id = active_tx.active ? active_tx.tx_id : 0;
+    auto new_row = std::make_shared<Row>();
+    new_row->row_id = row_id;
+    new_row->created_tx_id = tx_id;
+    new_row->expired_tx_id = UINT64_MAX;
+    new_row->col_count = static_cast<uint16_t>(tbl.columns.size());
+    new_row->cells.resize(tbl.columns.size());
+
+    if (n > 0) {
+      std::unordered_set<std::string> seen;
+      seen.reserve(n);
+      for (size_t i = 0; i < n; ++i) {
+        if (!tags[i] || !seen.insert(std::string(tags[i])).second) {
+          err_out = "duplicate or null string tag in multivalued cell";
+          return false;
+        }
+      }
+    }
+
+    {
+      std::unique_lock<std::shared_mutex> rvl(tbl.rows_vec_mtx);
+      if (row_id >= tbl.rows.size()) {
+        tbl.rows.resize(row_id + 1);
+      }
+    }
+    std::shared_lock<std::shared_mutex> rvl(tbl.rows_vec_mtx);
+    std::unique_lock<std::shared_mutex> rsl(
+        tbl.row_stripes[row_id & (Table::NUM_ROW_STRIPES - 1)]);
+
+    auto id_it = tbl.col_map.find("id");
+    if (id_it != tbl.col_map.end() && id_it->second != tag_col_idx) {
+      size_t id_idx = id_it->second;
+      Value id_val = static_cast<int64_t>(row_id);
+      if (tbl.columns[id_idx].is_primary_key || tbl.columns[id_idx].is_unique) {
+        if (tbl.pools[id_idx]->hasRowIds(id_val)) {
+          err_out = "duplicate primary/unique key id=" + std::to_string(row_id);
+          return false;
+        }
+      }
+      new_row->cells[id_idx].allocate(1);
+      bool is_new = false;
+      PooledValue *pv = tbl.pools[id_idx]->intern(id_val, row_id, is_new);
+      new_row->cells[id_idx].pushSlot(pv, 0);
+      new_row->cells[id_idx].state = CELL_POPULATED;
+    }
+
+    Cell &tcell = new_row->cells[tag_col_idx];
+    if (n == 0) {
+      tcell.state = CELL_EMPTY_LIST;
+    } else {
+      tcell.allocate(static_cast<uint16_t>(n));
+      for (size_t i = 0; i < n; ++i) {
+        bool is_new = false;
+        PooledValue *pv = tbl.pools[tag_col_idx]->intern(
+            std::string(tags[i]), row_id, is_new);
+        tcell.pushSlot(pv, metas ? metas[i] : 0);
+      }
+      tcell.state = CELL_POPULATED;
+    }
+
+    tbl.rows[row_id] = std::move(new_row);
+    return true;
+  }
+
+  bool appendValueFast(const std::string &tbl_name, const std::string &col_name,
+                       uint32_t row_id, const Value &val, uint64_t meta,
+                       std::string &err_out) {
+    std::shared_lock<std::shared_mutex> lock(catalog_mtx);
+    MemoryTracker::Scoped scope(&tracker);
+    auto tit = catalog.find(tbl_name);
+    if (tit == catalog.end()) {
+      err_out = "table '" + tbl_name + "' does not exist";
+      return false;
+    }
+    Table &tbl = *tit->second;
+    auto cit = tbl.col_map.find(col_name);
+    if (cit == tbl.col_map.end()) {
+      err_out = "column '" + col_name + "' does not exist in '" + tbl_name + "'";
+      return false;
+    }
+    size_t col_idx = cit->second;
+    std::shared_lock<std::shared_mutex> rvl(tbl.rows_vec_mtx);
+    std::unique_lock<std::shared_mutex> rsl(
+        tbl.row_stripes[row_id & (Table::NUM_ROW_STRIPES - 1)]);
+    if (row_id >= tbl.rows.size() || !tbl.rows[row_id] ||
+        tbl.rows[row_id]->is_deleted) {
+      err_out = "row_id " + std::to_string(row_id) + " does not exist";
+      return false;
+    }
+    Cell &cell = tbl.rows[row_id]->cells[col_idx];
+    if (cell.containsValue(val)) {
+      err_out = "duplicate value in multivalued cell: " + valueToString(val);
+      return false;
+    }
+    bool is_new = false;
+    PooledValue *pv = tbl.pools[col_idx]->intern(val, row_id, is_new);
+    cell.pushSlot(pv, meta);
+    cell.state = CELL_POPULATED;
+    return true;
+  }
+
+  bool removeValueFast(const std::string &tbl_name, const std::string &col_name,
+                       uint32_t row_id, const Value &val,
+                       std::string &err_out) {
+    std::shared_lock<std::shared_mutex> lock(catalog_mtx);
+    MemoryTracker::Scoped scope(&tracker);
+    auto tit = catalog.find(tbl_name);
+    if (tit == catalog.end()) {
+      err_out = "table '" + tbl_name + "' does not exist";
+      return false;
+    }
+    Table &tbl = *tit->second;
+    auto cit = tbl.col_map.find(col_name);
+    if (cit == tbl.col_map.end()) {
+      err_out = "column '" + col_name + "' does not exist in '" + tbl_name + "'";
+      return false;
+    }
+    size_t col_idx = cit->second;
+    std::shared_lock<std::shared_mutex> rvl(tbl.rows_vec_mtx);
+    std::unique_lock<std::shared_mutex> rsl(
+        tbl.row_stripes[row_id & (Table::NUM_ROW_STRIPES - 1)]);
+    if (row_id >= tbl.rows.size() || !tbl.rows[row_id] ||
+        tbl.rows[row_id]->is_deleted) {
+      err_out = "row_id " + std::to_string(row_id) + " does not exist";
+      return false;
+    }
+    Cell &cell = tbl.rows[row_id]->cells[col_idx];
+    for (uint16_t i = 0; i < cell.count; ++i) {
+      if (valuesEqual(cell.targetAt(i)->data, val)) {
+        PooledValue *old_pv = cell.targetAt(i);
+        cell.removeSlotAt(i);
+        if (cell.count == 0) {
+          cell.state = CELL_EMPTY_LIST;
+        }
+        tbl.pools[col_idx]->release(old_pv, row_id);
+        return true;
+      }
+    }
+    err_out = "tag " + valueToString(val) + " not present in row_id " +
+              std::to_string(row_id);
+    return false;
+  }
+
+  std::vector<uint32_t> intersectStrTagsFast(const std::string &tbl_name,
+                                             const std::string &col_name,
+                                             const char *const *tags, size_t n,
+                                             bool &ok_out,
+                                             std::string &err_out) {
+    std::shared_lock<std::shared_mutex> lock(catalog_mtx);
+    ok_out = true;
+    if (n == 0)
+      return {};
+    auto tit = catalog.find(tbl_name);
+    if (tit == catalog.end()) {
+      ok_out = false;
+      err_out = "table '" + tbl_name + "' does not exist";
+      return {};
+    }
+    Table &tbl = *tit->second;
+    auto cit = tbl.col_map.find(col_name);
+    if (cit == tbl.col_map.end()) {
+      ok_out = false;
+      err_out = "column '" + col_name + "' does not exist in '" + tbl_name + "'";
+      return {};
+    }
+    std::vector<Value> vals;
+    vals.reserve(n);
+    for (size_t i = 0; i < n; ++i) {
+      vals.emplace_back(std::string(tags[i] ? tags[i] : ""));
+    }
+    return tbl.pools[cit->second]->intersectValues(vals);
+  }
 };
 
 // 13. C ABI Implementation
@@ -4073,6 +4315,99 @@ cdb_result_t cdb_intersect_tags(cdb_t *db, const char *table, const char *col,
   std::string err;
   std::vector<uint32_t> ids =
       db->engine.intersectTagsFast(table, col, tags, n, ok, err);
+  auto t1 = std::chrono::steady_clock::now();
+  uint64_t ns = static_cast<uint64_t>(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count());
+  if (!ok) {
+    db->setError(err);
+    empty.exec_ns = ns;
+    return empty;
+  }
+  return makeCdbResult(ids, ns);
+}
+
+int cdb_insert_str_tags_meta(cdb_t *db, const char *table, const char *col,
+                             uint32_t row_id, const char *const *tags,
+                             const uint64_t *metas, size_t n) {
+  if (!db || !table || !col || (n > 0 && !tags)) {
+    if (db)
+      db->setError("invalid argument to cdb_insert_str_tags_meta");
+    return -1;
+  }
+  db->clearError();
+  std::string err;
+  try {
+    if (!db->engine.insertStrTagsFast(table, col, row_id, tags, metas, n,
+                                      err)) {
+      db->setError(err);
+      return -1;
+    }
+    return 0;
+  } catch (const std::exception &ex) {
+    db->setError(ex.what());
+    return -1;
+  }
+}
+
+int cdb_append_str_tag_meta(cdb_t *db, const char *table, const char *col,
+                            uint32_t row_id, const char *tag, uint64_t meta) {
+  if (!db || !table || !col || !tag) {
+    if (db)
+      db->setError("invalid argument to cdb_append_str_tag_meta");
+    return -1;
+  }
+  db->clearError();
+  std::string err;
+  try {
+    if (!db->engine.appendValueFast(table, col, row_id, std::string(tag), meta,
+                                    err)) {
+      db->setError(err);
+      return -1;
+    }
+    return 0;
+  } catch (const std::exception &ex) {
+    db->setError(ex.what());
+    return -1;
+  }
+}
+
+int cdb_remove_str_tag(cdb_t *db, const char *table, const char *col,
+                       uint32_t row_id, const char *tag) {
+  if (!db || !table || !col || !tag) {
+    if (db)
+      db->setError("invalid argument to cdb_remove_str_tag");
+    return -1;
+  }
+  db->clearError();
+  std::string err;
+  try {
+    if (!db->engine.removeValueFast(table, col, row_id, std::string(tag),
+                                    err)) {
+      db->setError(err);
+      return -1;
+    }
+    return 0;
+  } catch (const std::exception &ex) {
+    db->setError(ex.what());
+    return -1;
+  }
+}
+
+cdb_result_t cdb_intersect_str_tags(cdb_t *db, const char *table,
+                                    const char *col, const char *const *tags,
+                                    size_t n) {
+  cdb_result_t empty{};
+  if (!db || !table || !col || (n > 0 && !tags)) {
+    if (db)
+      db->setError("invalid argument to cdb_intersect_str_tags");
+    return empty;
+  }
+  db->clearError();
+  auto t0 = std::chrono::steady_clock::now();
+  bool ok = true;
+  std::string err;
+  std::vector<uint32_t> ids =
+      db->engine.intersectStrTagsFast(table, col, tags, n, ok, err);
   auto t1 = std::chrono::steady_clock::now();
   uint64_t ns = static_cast<uint64_t>(
       std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count());

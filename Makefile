@@ -1,9 +1,11 @@
 CXX := g++
 CXXFLAGS := -std=c++17 -O3 -Wall -Wextra -Werror -pthread
+BENCH_FLAGS := -std=c++17 -O3 -march=native -Wall -Wextra -Werror -pthread
 ASAN_FLAGS := -std=c++17 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-omit-frame-pointer -pthread
 TSAN_FLAGS := -std=c++17 -O2 -g -Wall -Wextra -Werror -fsanitize=thread -pthread
+DUCKDB_LD := $(if $(wildcard /usr/include/duckdb.hpp /usr/local/include/duckdb.hpp /opt/homebrew/include/duckdb.hpp),-lduckdb,)
 
-.PHONY: all asan tsan test clean
+.PHONY: all asan tsan bench test clean
 
 all: libcustomdb.a db_engine
 
@@ -16,6 +18,9 @@ libcustomdb.a: customdb.o
 db_engine: server_main.cpp libcustomdb.a customdb.h
 	$(CXX) $(CXXFLAGS) server_main.cpp libcustomdb.a -o db_engine
 
+bench: libcustomdb.a benchmarks/bench.cpp customdb.h
+	$(CXX) $(BENCH_FLAGS) -I. benchmarks/bench.cpp libcustomdb.a -lsqlite3 $(DUCKDB_LD) -o bench
+
 asan: customdb.cpp customdb.h tests/test_c_abi.cpp
 	$(CXX) $(ASAN_FLAGS) -I. tests/test_c_abi.cpp customdb.cpp -o test_c_abi
 
@@ -26,5 +31,5 @@ test: asan
 	./test_c_abi
 
 clean:
-	rm -f customdb.o libcustomdb.a db_engine test_c_abi test_concurrency db.wal db.ckpt
-	rm -rf /tmp/cdb_test_*
+	rm -f customdb.o libcustomdb.a db_engine test_c_abi test_concurrency bench db.wal db.ckpt
+	rm -rf /tmp/cdb_test_* /tmp/cdb_bench_*
