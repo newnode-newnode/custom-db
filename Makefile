@@ -5,9 +5,24 @@ ASAN_FLAGS := -std=c++17 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefin
 TSAN_FLAGS := -std=c++17 -O2 -g -Wall -Wextra -Werror -fsanitize=thread -pthread
 DUCKDB_LD := $(if $(wildcard /usr/include/duckdb.hpp /usr/local/include/duckdb.hpp /opt/homebrew/include/duckdb.hpp),-lduckdb,)
 
-.PHONY: all asan tsan bench test clean
+UNAME_S := $(shell uname -s)
+ifeq ($(UNAME_S),Darwin)
+  SHARED_EXT := dylib
+  SHARED_FLAGS := -dynamiclib -fPIC
+else
+  SHARED_EXT := so
+  SHARED_FLAGS := -shared -fPIC
+endif
+SHARED_LIB := libcustomdb.$(SHARED_EXT)
+
+.PHONY: all shared asan tsan bench test clean
 
 all: libcustomdb.a db_engine
+
+shared: $(SHARED_LIB)
+
+$(SHARED_LIB): customdb.cpp customdb.h
+	$(CXX) $(CXXFLAGS) $(SHARED_FLAGS) customdb.cpp -o $(SHARED_LIB)
 
 customdb.o: customdb.cpp customdb.h
 	$(CXX) $(CXXFLAGS) -c customdb.cpp -o customdb.o
@@ -31,5 +46,5 @@ test: asan
 	./test_c_abi
 
 clean:
-	rm -f customdb.o libcustomdb.a db_engine test_c_abi test_concurrency bench db.wal db.ckpt
+	rm -f customdb.o libcustomdb.a libcustomdb.so libcustomdb.dylib db_engine test_c_abi test_concurrency bench db.wal db.ckpt
 	rm -rf /tmp/cdb_test_* /tmp/cdb_bench_*

@@ -1,0 +1,10 @@
+{
+  "name": "customdb",
+  "version": "1.0.0",
+  "description": "Node.js wrapper for the Custom DB multivalued pointer-pool engine",
+  "main": "index.js",
+  "scripts": {
+    "test": "node test_sdk.js"
+  },
+  "license": "MIT"
+}
