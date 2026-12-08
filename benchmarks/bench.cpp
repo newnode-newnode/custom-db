@@ -200,12 +200,16 @@ static BenchResult runCustomDB(const Dataset &ds) {
   res.p95_us = percentile(q_lat_us, 0.95);
   res.p99_us = percentile(q_lat_us, 0.99);
 
-  // Single-Tag Mutation Throughput (100,000 APPEND / REMOVE ops)
+  // Single-Tag Mutation Throughput (100,000 APPEND / REMOVE ops, batch=1000 WAL)
   std::vector<double> mut_lat_us;
   mut_lat_us.reserve(Dataset::NUM_MUTATIONS);
   const std::string mut_tag = "mut_tag_benchmark_extra_0123456789abcdef";
   auto mt0 = std::chrono::steady_clock::now();
   for (size_t i = 0; i < Dataset::NUM_MUTATIONS; ++i) {
+    if ((i % 1000) == 0) {
+      cdb_result_t tx = cdb_exec(db, "BEGIN;");
+      cdb_free_result(&tx);
+    }
     uint32_t rid = static_cast<uint32_t>((i / 2) % ds.num_rows);
     auto t0 = std::chrono::steady_clock::now();
     if ((i & 1U) == 0) {
@@ -219,6 +223,10 @@ static BenchResult runCustomDB(const Dataset &ds) {
     auto t1 = std::chrono::steady_clock::now();
     mut_lat_us.push_back(
         std::chrono::duration<double, std::micro>(t1 - t0).count());
+    if (((i + 1) % 1000) == 0) {
+      cdb_result_t tx = cdb_exec(db, "COMMIT;");
+      cdb_free_result(&tx);
+    }
   }
   auto mt1 = std::chrono::steady_clock::now();
   double mut_sec = std::chrono::duration<double>(mt1 - mt0).count();
@@ -351,7 +359,7 @@ static BenchResult runSQLite(const Dataset &ds) {
   res.p95_us = percentile(q_lat_us, 0.95);
   res.p99_us = percentile(q_lat_us, 0.99);
 
-  // Single-Tag Mutation Throughput (100,000 APPEND / REMOVE ops)
+  // Single-Tag Mutation Throughput (100,000 APPEND / REMOVE ops, batch=1000 WAL)
   sqlite3_stmt *app_stmt = nullptr;
   sqlite3_stmt *rem_stmt = nullptr;
   assert(sqlite3_prepare_v2(
@@ -366,6 +374,9 @@ static BenchResult runSQLite(const Dataset &ds) {
   mut_lat_us.reserve(Dataset::NUM_MUTATIONS);
   auto mt0 = std::chrono::steady_clock::now();
   for (size_t i = 0; i < Dataset::NUM_MUTATIONS; ++i) {
+    if ((i % 1000) == 0) {
+      exec_sql("BEGIN;");
+    }
     sqlite3_int64 rid = static_cast<sqlite3_int64>((i / 2) % ds.num_rows);
     auto t0 = std::chrono::steady_clock::now();
     if ((i & 1U) == 0) {
@@ -385,6 +396,9 @@ static BenchResult runSQLite(const Dataset &ds) {
     auto t1 = std::chrono::steady_clock::now();
     mut_lat_us.push_back(
         std::chrono::duration<double, std::micro>(t1 - t0).count());
+    if (((i + 1) % 1000) == 0) {
+      exec_sql("COMMIT;");
+    }
   }
   auto mt1 = std::chrono::steady_clock::now();
   sqlite3_finalize(app_stmt);
@@ -490,10 +504,10 @@ int main(int argc, char **argv) {
             << " | " << sql_res.p95_us << " |\n";
   std::cout << "| 3-Way Intersection `p99` (us) | " << cdb_res.p99_us
             << " | " << sql_res.p99_us << " |\n";
-  std::cout << "| Mutation Throughput (ops/sec) | " << cdb_res.mut_ops_sec
-            << " | " << sql_res.mut_ops_sec << " |\n";
-  std::cout << "| Mutation Latency `p99` (us) | " << cdb_res.mut_p99_us
-            << " | " << sql_res.mut_p99_us << " |\n";
+  std::cout << "| Mutation Throughput (ops/sec, batch=1000, WAL) | "
+            << cdb_res.mut_ops_sec << " | " << sql_res.mut_ops_sec << " |\n";
+  std::cout << "| Mutation Latency `p99` (us, batch=1000, WAL) | "
+            << cdb_res.mut_p99_us << " | " << sql_res.mut_p99_us << " |\n";
   std::cout << "| Cold Recovery Time (ms) | " << cdb_res.recovery_ms << " | "
             << sql_res.recovery_ms << " |\n";
   std::cout << "| 10K-Query Result Checksum | " << cdb_res.query_checksum

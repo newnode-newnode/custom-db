@@ -91,15 +91,17 @@ python3 scripts/wal_shipper.py --data-dir . --s3-bucket my-bucket --endpoint-url
 
 ## Benchmark: 1,000,000 Rows vs. Tuned SQLite3
 
-Deterministic Zipfian dataset ($\alpha = 1.1$, `1,000,000` items, `8–24` tags/item = `16,002,337` total tag assignments, `10,000` unique `32–64 byte` strings). Measured in isolated child processes (`-std=c++17 -O3 -march=native`) against normalized SQLite3 (`WAL`, `synchronous=NORMAL`, `256 MB` cache, covering indexes `(tag, item_id)` and `(item_id, tag)`):
+- **Compiler:** C++17 (`-std=c++17 -O3 -march=native`)
+- **Dataset:** Deterministic Zipfian ($\alpha = 1.1$), `1,000,000` items, `8–24` tags/item (`16,002,337` total tag assignments), `10,000` unique `32–64 byte` strings.
+- **Baselines:** Isolated `fork()` processes; Custom DB vs. normalized SQLite3 (`WAL`, `synchronous=NORMAL`, `256 MB` cache, covering indexes `(tag, item_id)` and `(item_id, tag)`). Mutations run under identical `BEGIN`/`COMMIT` batching (`batch=1000, WAL`).
 
 | Metric | Custom DB | SQLite3 (WAL + Covering Indexes) |
 | :--- | ---: | ---: |
-| Peak OS `VmRSS` (MB) | 1032.16 | 846.61 |
-| 3-Way Intersection `p50` (us) | 19.17 | 1198.62 |
-| 3-Way Intersection `p95` (us) | 70.62 | 2417.62 |
-| 3-Way Intersection `p99` (us) | 155.92 | 4185.33 |
-| Mutation Throughput (ops/sec) | 2260548.98 | 27940.57 |
-| Mutation Latency `p99` (us) | 2.04 | 101.08 |
-| Cold Recovery Time (ms) | 2095.07 | 3.99 |
+| Peak OS `VmRSS` (MB) | 1036.88 | 848.45 |
+| 3-Way Intersection `p50` (us) | 16.38 | 1326.88 |
+| 3-Way Intersection `p95` (us) | 50.58 | 3651.67 |
+| 3-Way Intersection `p99` (us) | 113.79 | 4745.12 |
+| Mutation Throughput (ops/sec, batch=1000, WAL) | 2120836.44 | 152625.88 |
+| Mutation Latency `p99` (us, batch=1000, WAL) | 2.38 | 13.96 |
+| Cold Recovery Time (ms) | 1134.59 | 3.33 |
 | 10K-Query Result Checksum | 42801 | 42801 (EXACT MATCH) |

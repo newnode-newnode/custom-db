@@ -707,6 +707,14 @@ public:
     return false;
   }
 
+  void reserveShards(size_t expected_total) {
+    size_t per_shard = (expected_total / NUM_SHARDS) + 16;
+    for (size_t s = 0; s < NUM_SHARDS; ++s) {
+      std::unique_lock<std::shared_mutex> lk(shards[s].mtx);
+      shards[s].hash_index.reserve(per_shard);
+    }
+  }
+
   PooledValue *allocRecovered(uint32_t v_id, const Value &val) {
     Shard &shard = shards[shardIndex(val)];
     std::unique_lock<std::shared_mutex> lk(shard.mtx);
@@ -3324,6 +3332,13 @@ public:
           uint32_t val_len = static_cast<uint32_t>(val_str.size());
           ofs.write(reinterpret_cast<const char *>(&val_len), sizeof(val_len));
           ofs.write(val_str.data(), val_len);
+          uint32_t rids_cnt = static_cast<uint32_t>(pv->row_ids.size());
+          ofs.write(reinterpret_cast<const char *>(&rids_cnt),
+                    sizeof(rids_cnt));
+          if (rids_cnt > 0) {
+            ofs.write(reinterpret_cast<const char *>(pv->row_ids.data()),
+                      rids_cnt * sizeof(uint32_t));
+          }
         });
       }
 
@@ -3366,13 +3381,15 @@ public:
     catalog.clear();
     tracker.allocated_bytes.store(0);
 
-    // Recover from checkpoint
+    // Recover from checkpoint (with 1 MB I/O buffer)
+    std::vector<char> io_buf(1 << 20);
     std::ifstream ifs(checkpoint_file, std::ios::binary);
     if (!ifs.is_open()) {
       lock.unlock();
       seedDefaultCatalog();
       return false;
     }
+    ifs.rdbuf()->pubsetbuf(io_buf.data(), io_buf.size());
 
     uint64_t ckpt_lsn = 0;
     ifs.read(reinterpret_cast<char *>(&ckpt_lsn), sizeof(ckpt_lsn));
@@ -3412,6 +3429,8 @@ public:
       for (size_t c = 0; c < table->columns.size(); ++c) {
         uint32_t pool_size = 0;
         ifs.read(reinterpret_cast<char *>(&pool_size), sizeof(pool_size));
+        table->pools[c]->reserveShards(pool_size);
+        col_id_to_pv[c].reserve(pool_size);
         for (uint32_t p_i = 0; p_i < pool_size; ++p_i) {
           uint32_t v_id = 0;
           ifs.read(reinterpret_cast<char *>(&v_id), sizeof(v_id));
@@ -3419,6 +3438,9 @@ public:
           ifs.read(reinterpret_cast<char *>(&val_len), sizeof(val_len));
           std::string v_str(val_len, '\0');
           ifs.read(&v_str[0], val_len);
+
+          uint32_t rids_cnt = 0;
+          ifs.read(reinterpret_cast<char *>(&rids_cnt), sizeof(rids_cnt));
 
           Value val = v_str;
           if (table->columns[c].type == ColumnType::INT) {
@@ -3428,8 +3450,15 @@ public:
             }
           }
 
-          // Fresh allocation at new ASLR address in SlabArena!
+          // Fresh allocation at new ASLR address in SlabArena + bulk posting load
           PooledValue *fresh_pv = table->pools[c]->allocRecovered(v_id, val);
+          if (rids_cnt > 0) {
+            fresh_pv->row_ids.resize(rids_cnt);
+            ifs.read(reinterpret_cast<char *>(fresh_pv->row_ids.data()),
+                     rids_cnt * sizeof(uint32_t));
+            MemoryTracker::recordAlloc(fresh_pv->row_ids.capacity() *
+                                       sizeof(uint32_t));
+          }
           col_id_to_pv[c][v_id] = fresh_pv;
         }
       }
@@ -3465,8 +3494,7 @@ public:
                   (c < col_id_to_pv.size()) ? col_id_to_pv[c][v_id] : nullptr;
               if (target_pv) {
                 cell.pushSlot(target_pv, meta);
-                target_pv->ref_count.fetch_add(1);
-                target_pv->addRowId(row->row_id);
+                target_pv->ref_count.fetch_add(1, std::memory_order_relaxed);
               }
             }
           }
