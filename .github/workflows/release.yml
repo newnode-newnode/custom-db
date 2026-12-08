@@ -14,7 +14,7 @@ jobs:
           - os: ubuntu-latest
             lib_name: libcustomdb.so
             bin_suffix: linux-x86_64
-          - os: macos-14
+          - os: macos-15
             lib_name: libcustomdb.dylib
             bin_suffix: macos-arm64
     runs-on: ${{ matrix.os }}
@@ -48,6 +48,7 @@ jobs:
 
   release:
     needs: build-and-package
+    if: ${{ always() && needs.build-and-package.result != 'failure' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
