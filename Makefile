@@ -36,8 +36,10 @@ db_engine: server_main.cpp libcustomdb.a customdb.h
 bench: libcustomdb.a benchmarks/bench.cpp customdb.h
 	$(CXX) $(BENCH_FLAGS) -I. benchmarks/bench.cpp libcustomdb.a -lsqlite3 $(DUCKDB_LD) -o bench
 
-asan: customdb.cpp customdb.h tests/test_c_abi.cpp
+asan: customdb.cpp customdb.h tests/test_c_abi.cpp tests/test_differential.cpp tests/test_recovery.cpp
 	$(CXX) $(ASAN_FLAGS) -I. tests/test_c_abi.cpp customdb.cpp -o test_c_abi
+	$(CXX) $(ASAN_FLAGS) -I. tests/test_differential.cpp customdb.cpp -o test_differential
+	$(CXX) $(ASAN_FLAGS) -I. tests/test_recovery.cpp customdb.cpp -o test_recovery
 
 tsan: customdb.cpp customdb.h tests/test_concurrency.cpp
 	$(CXX) $(TSAN_FLAGS) -I. tests/test_concurrency.cpp customdb.cpp -o test_concurrency
@@ -46,5 +48,5 @@ test: asan
 	./test_c_abi
 
 clean:
-	rm -f customdb.o libcustomdb.a libcustomdb.so libcustomdb.dylib db_engine test_c_abi test_concurrency bench db.wal db.ckpt
+	rm -f customdb.o libcustomdb.a libcustomdb.so libcustomdb.dylib db_engine test_c_abi test_differential test_recovery test_concurrency bench db.wal db.ckpt
 	rm -rf /tmp/cdb_test_* /tmp/cdb_bench_*

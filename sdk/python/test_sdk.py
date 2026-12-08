@@ -22,12 +22,15 @@ def main() -> None:
             assert db.intersect_tags("items", "tags", [20, 30]) == [0, 1]
             assert db.intersect_tags("items", "tags", [20, 50]) == [1]
 
-            # String tags
+            # String tags + UTF-8 / quotes / empty / large payload
             db.exec("CREATE TABLE docs (id INT PRIMARY KEY, tags MULTI STRING);")
             db.insert_tags("docs", "tags", 0, ["ai", "db"], metas=[10, 20])
             db.insert_tags("docs", "tags", 1, ["ai", "systems"], metas=[50, 60])
-            assert db.pool_unique_count("docs", "tags") == 3
+            db.insert_tags("docs", "tags", 2, ["café", "🚀", "", "x" * 2048])
+            assert db.pool_unique_count("docs", "tags") == 7
             assert db.intersect_tags("docs", "tags", ["ai"]) == [0, 1]
+            assert db.intersect_tags("docs", "tags", ["café", "🚀"]) == [2]
+            assert db.intersect_tags("docs", "tags", [""]) == [2]
             assert db.exec(
                 'SELECT * FROM docs WHERE tags CONTAINS "ai" META >= 50;'
             ) == [1]

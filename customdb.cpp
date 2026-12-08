@@ -430,7 +430,8 @@ enum WalOpType : uint8_t {
   WAL_OP_INSERT = 8,
   WAL_OP_UPDATE = 9,
   WAL_OP_DELETE = 10,
-  WAL_OP_CHECKPOINT = 11
+  WAL_OP_CHECKPOINT = 11,
+  WAL_OP_SQL = 12
 };
 
 struct WalFrameHeader {
@@ -553,6 +554,7 @@ public:
   }
 
   uint64_t getLsn() const { return current_lsn.load(); }
+  void setLsn(uint64_t next_lsn) { current_lsn.store(next_lsn); }
   size_t getFrameCount() const { return total_frames.load(); }
   const std::string &getWalPath() const { return wal_path; }
 
@@ -1328,6 +1330,7 @@ private:
   std::atomic<uint64_t> current_tx_id{1};
   TxContext active_tx;
   std::string checkpoint_file{"db.ckpt"};
+  bool replaying_wal{false};
 
   static std::string makePath(const std::string &dir, const std::string &file) {
     if (dir.empty())
@@ -1337,16 +1340,20 @@ private:
     return dir + "/" + file;
   }
 
+  static std::string makeWalPath(const std::string &dir) {
+    if (!dir.empty()) {
+      mkdir(dir.c_str(), 0755);
+    }
+    return makePath(dir, "db.wal");
+  }
+
 public:
   std::string current_mode{"box"};
 
   explicit DbEngine(const std::string &data_dir = "", bool seed_default = true)
-      : wal(makePath(data_dir, "db.wal")),
+      : wal(makeWalPath(data_dir)),
         checkpoint_file(makePath(data_dir, "db.ckpt")) {
     MemoryTracker::Scoped scope(&tracker);
-    if (!data_dir.empty()) {
-      mkdir(data_dir.c_str(), 0755);
-    }
     if (seed_default) {
       seedDefaultCatalog();
     }
@@ -1398,6 +1405,9 @@ public:
     size_t pos = 0;
 
     while (pos < tokens.size() && tokens[pos].type != TokenType::END_OF_FILE) {
+      size_t stmt_start = pos;
+      std::string stmt_kw =
+          (tokens[pos].type == TokenType::IDENT) ? toUpper(tokens[pos].text) : "";
       QueryResult r = executeStatement(tokens, pos);
       for (auto &l : r.logs)
         combined.logs.push_back(std::move(l));
@@ -1406,6 +1416,31 @@ public:
         combined.error = r.error;
         combined.formatted_output = r.error;
         return combined;
+      }
+      if (!replaying_wal &&
+          (stmt_kw == "CREATE" || stmt_kw == "DROP" || stmt_kw == "ALTER" ||
+           stmt_kw == "INSERT" || stmt_kw == "UPDATE" || stmt_kw == "DELETE")) {
+        std::string stmt_sql;
+        for (size_t i = stmt_start; i < pos && i < tokens.size(); ++i) {
+          if (tokens[i].type == TokenType::END_OF_FILE)
+            break;
+          if (i > stmt_start)
+            stmt_sql += ' ';
+          if (tokens[i].type == TokenType::STRING) {
+            stmt_sql += '"';
+            for (char ch : tokens[i].text) {
+              if (ch == '"' || ch == '\\')
+                stmt_sql += '\\';
+              stmt_sql += ch;
+            }
+            stmt_sql += '"';
+          } else {
+            stmt_sql += tokens[i].text;
+          }
+        }
+        if (!stmt_sql.empty()) {
+          wal.appendFrame(WAL_OP_SQL, active_tx.tx_id, stmt_sql);
+        }
       }
       combined.affected_table = r.affected_table;
       combined.rows_affected = r.rows_affected;
@@ -3524,25 +3559,76 @@ public:
       catalog[tname] = std::move(table);
     }
 
-    // Validate WAL frames up to first truncated or CRC32-corrupted trailing frame
-    std::ifstream wal_ifs(wal.getWalPath(), std::ios::binary);
-    if (wal_ifs.is_open()) {
-      WalFrameHeader hdr{};
-      while (wal_ifs.read(reinterpret_cast<char *>(&hdr), sizeof(hdr))) {
-        if (hdr.payload_len > (64U * 1024U * 1024U)) {
-          break; // Implausible length: corrupted header
-        }
-        std::string payload(hdr.payload_len, '\0');
-        if (hdr.payload_len > 0 &&
-            !wal_ifs.read(&payload[0], hdr.payload_len)) {
-          break; // Truncated trailing frame
-        }
-        uint32_t actual_crc = CRC32::calculate(
-            reinterpret_cast<const uint8_t *>(payload.data()), payload.size());
-        if (actual_crc != hdr.crc32) {
-          break; // Corrupted trailing frame: stop safely
+    // Read & validate post-checkpoint WAL frames up to first truncated or CRC32-corrupted trailing frame
+    std::vector<WalRecord> replay_frames;
+    uint64_t max_valid_lsn = ckpt_lsn;
+    {
+      std::ifstream wal_ifs(wal.getWalPath(), std::ios::binary);
+      if (wal_ifs.is_open()) {
+        WalFrameHeader hdr{};
+        while (wal_ifs.read(reinterpret_cast<char *>(&hdr), sizeof(hdr))) {
+          if (hdr.payload_len > (64U * 1024U * 1024U)) {
+            break; // Implausible length: corrupted header
+          }
+          std::string payload(hdr.payload_len, '\0');
+          if (hdr.payload_len > 0 &&
+              !wal_ifs.read(&payload[0], hdr.payload_len)) {
+            break; // Truncated trailing frame
+          }
+          uint32_t actual_crc = CRC32::calculate(
+              reinterpret_cast<const uint8_t *>(payload.data()),
+              payload.size());
+          if (actual_crc != hdr.crc32) {
+            break; // Corrupted trailing frame: stop safely
+          }
+          if (hdr.lsn > max_valid_lsn) {
+            max_valid_lsn = hdr.lsn;
+          }
+          if (hdr.lsn > ckpt_lsn) {
+            WalRecord rec;
+            rec.lsn = hdr.lsn;
+            rec.crc32 = hdr.crc32;
+            rec.op_type = hdr.op_type;
+            rec.tx_id = hdr.tx_id;
+            rec.payload = std::move(payload);
+            replay_frames.push_back(std::move(rec));
+          }
         }
       }
+    }
+
+    active_tx.active = false;
+    active_tx.wal_commands.clear();
+    wal.setLsn(max_valid_lsn + 1);
+    lock.unlock();
+
+    // Replay committed post-checkpoint WAL frames (discarding uncommitted trailing tx)
+    if (!replay_frames.empty()) {
+      replaying_wal = true;
+      bool in_tx = false;
+      std::vector<std::string> pending_tx_sql;
+      for (const auto &rec : replay_frames) {
+        if (rec.op_type == WAL_OP_BEGIN_TX) {
+          in_tx = true;
+          pending_tx_sql.clear();
+        } else if (rec.op_type == WAL_OP_COMMIT_TX) {
+          for (const auto &s : pending_tx_sql) {
+            executeBatch(s);
+          }
+          pending_tx_sql.clear();
+          in_tx = false;
+        } else if (rec.op_type == WAL_OP_ROLLBACK_TX) {
+          pending_tx_sql.clear();
+          in_tx = false;
+        } else if (rec.op_type == WAL_OP_SQL) {
+          if (in_tx) {
+            pending_tx_sql.push_back(rec.payload);
+          } else {
+            executeBatch(rec.payload);
+          }
+        }
+      }
+      replaying_wal = false;
     }
 
     return true;
