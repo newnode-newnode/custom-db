@@ -2,6 +2,7 @@
 // Zero-Dependency C++17 Standard Library & POSIX Sockets
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cassert>
 #include <cctype>
@@ -630,31 +631,50 @@ public:
   }
 };
 
+inline std::vector<uint32_t>
+gallopIntersectLists(std::vector<const std::vector<uint32_t> *> &lists);
+
 class ColumnPool {
 public:
-  SlabArena arena;
-  std::unordered_map<Value, PooledValue *, ValueHash> hash_index;
-  std::map<Value, PooledValue *, ValueLess> ordered_index;
-  uint32_t next_value_id{1};
+  static constexpr size_t NUM_SHARDS = 64;
+
+  struct Shard {
+    mutable std::shared_mutex mtx;
+    SlabArena arena;
+    std::unordered_map<Value, PooledValue *, ValueHash> hash_index;
+    std::map<Value, PooledValue *, ValueLess> ordered_index;
+  };
+
+  std::array<Shard, NUM_SHARDS> shards;
+  std::atomic<uint32_t> next_value_id{1};
+
+  static size_t shardIndex(const Value &val) {
+    return std::hash<std::string>{}(valueToString(val)) & 63U;
+  }
 
   ~ColumnPool() { clear(); }
 
   void clear() {
-    for (auto &pair : hash_index) {
-      if (pair.second) {
-        pair.second->~PooledValue();
+    for (size_t s = 0; s < NUM_SHARDS; ++s) {
+      std::unique_lock<std::shared_mutex> lk(shards[s].mtx);
+      for (auto &pair : shards[s].hash_index) {
+        if (pair.second) {
+          pair.second->~PooledValue();
+        }
       }
+      shards[s].hash_index.clear();
+      shards[s].ordered_index.clear();
+      shards[s].arena.clear();
     }
-    hash_index.clear();
-    ordered_index.clear();
-    arena.clear();
-    next_value_id = 1;
+    next_value_id.store(1, std::memory_order_relaxed);
   }
 
-  // O(1) Interning
+  // O(1) Striped Interning
   PooledValue *intern(const Value &val, uint32_t row_id, bool &is_new) {
-    auto it = hash_index.find(val);
-    if (it != hash_index.end()) {
+    Shard &shard = shards[shardIndex(val)];
+    std::unique_lock<std::shared_mutex> lk(shard.mtx);
+    auto it = shard.hash_index.find(val);
+    if (it != shard.hash_index.end()) {
       is_new = false;
       it->second->ref_count.fetch_add(1, std::memory_order_relaxed);
       it->second->addRowId(row_id);
@@ -662,36 +682,114 @@ public:
     }
 
     is_new = true;
-    PooledValue *pv = arena.alloc(next_value_id++, val);
+    uint32_t vid = next_value_id.fetch_add(1, std::memory_order_relaxed);
+    PooledValue *pv = shard.arena.alloc(vid, val);
     pv->addRowId(row_id);
-    hash_index[val] = pv;
-    ordered_index[val] = pv;
+    shard.hash_index[val] = pv;
+    shard.ordered_index[val] = pv;
     return pv;
   }
 
-  // Decrement ref count and return to slab free-list if zero
+  // Decrement ref count and return to shard slab free-list if zero
   bool release(PooledValue *pv, uint32_t row_id) {
     if (!pv)
       return false;
+    Shard &shard = shards[shardIndex(pv->data)];
+    std::unique_lock<std::shared_mutex> lk(shard.mtx);
     pv->removeRowId(row_id);
-    uint32_t prev_rc = pv->ref_count.fetch_sub(1, std::memory_order_relaxed);
+    uint32_t prev_rc = pv->ref_count.fetch_sub(1, std::memory_order_acq_rel);
     if (prev_rc <= 1) {
-      hash_index.erase(pv->data);
-      ordered_index.erase(pv->data);
-      arena.free(pv);
-      return true; // returned to slab free-list
+      shard.hash_index.erase(pv->data);
+      shard.ordered_index.erase(pv->data);
+      shard.arena.free(pv);
+      return true;
     }
     return false;
   }
 
-  PooledValue *find(const Value &val) const {
-    auto it = hash_index.find(val);
-    if (it != hash_index.end())
-      return it->second;
-    return nullptr;
+  PooledValue *allocRecovered(uint32_t v_id, const Value &val) {
+    Shard &shard = shards[shardIndex(val)];
+    std::unique_lock<std::shared_mutex> lk(shard.mtx);
+    PooledValue *pv = shard.arena.alloc(v_id, val);
+    pv->ref_count.store(0, std::memory_order_relaxed);
+    shard.hash_index[val] = pv;
+    shard.ordered_index[val] = pv;
+    uint32_t cur = next_value_id.load(std::memory_order_relaxed);
+    while (v_id >= cur &&
+           !next_value_id.compare_exchange_weak(cur, v_id + 1,
+                                                std::memory_order_relaxed)) {
+    }
+    return pv;
   }
 
-  // Range search using ordered_index in O(log U + K)
+  bool hasRowIds(const Value &val) const {
+    const Shard &shard = shards[shardIndex(val)];
+    std::shared_lock<std::shared_mutex> lk(shard.mtx);
+    auto it = shard.hash_index.find(val);
+    return it != shard.hash_index.end() && !it->second->row_ids.empty();
+  }
+
+  std::vector<uint32_t> findRowIdsCopy(const Value &val) const {
+    const Shard &shard = shards[shardIndex(val)];
+    std::shared_lock<std::shared_mutex> lk(shard.mtx);
+    auto it = shard.hash_index.find(val);
+    if (it != shard.hash_index.end()) {
+      return it->second->row_ids;
+    }
+    return {};
+  }
+
+  // Concurrent multi-tag galloping intersection with ascending shard shared_locks
+  std::vector<uint32_t> intersectValues(const std::vector<Value> &vals) const {
+    if (vals.empty())
+      return {};
+    std::vector<size_t> shard_ids;
+    shard_ids.reserve(vals.size());
+    for (const auto &v : vals) {
+      shard_ids.push_back(shardIndex(v));
+    }
+    std::sort(shard_ids.begin(), shard_ids.end());
+    shard_ids.erase(std::unique(shard_ids.begin(), shard_ids.end()),
+                    shard_ids.end());
+
+    std::vector<std::shared_lock<std::shared_mutex>> locks;
+    locks.reserve(shard_ids.size());
+    for (size_t s : shard_ids) {
+      locks.emplace_back(shards[s].mtx);
+    }
+
+    std::vector<const std::vector<uint32_t> *> lists;
+    lists.reserve(vals.size());
+    for (const auto &v : vals) {
+      const Shard &shard = shards[shardIndex(v)];
+      auto it = shard.hash_index.find(v);
+      if (it == shard.hash_index.end() || it->second->row_ids.empty()) {
+        return {};
+      }
+      lists.push_back(&it->second->row_ids);
+    }
+    return gallopIntersectLists(lists);
+  }
+
+  size_t totalUniqueCount() const {
+    size_t total = 0;
+    for (size_t s = 0; s < NUM_SHARDS; ++s) {
+      std::shared_lock<std::shared_mutex> lk(shards[s].mtx);
+      total += shards[s].hash_index.size();
+    }
+    return total;
+  }
+
+  template <typename Fn> void forEachValue(Fn &&fn) const {
+    for (size_t s = 0; s < NUM_SHARDS; ++s) {
+      std::shared_lock<std::shared_mutex> lk(shards[s].mtx);
+      for (const auto &kv : shards[s].hash_index) {
+        fn(kv.second);
+      }
+    }
+  }
+
+  // Range search across all 64 shards in ascending shard order
   std::vector<uint32_t> findRange(const std::string &op,
                                   const Value &target) const {
     std::vector<uint32_t> result_row_ids;
@@ -705,27 +803,31 @@ public:
       }
     };
 
-    if (op == "=") {
-      auto it = ordered_index.find(target);
-      if (it != ordered_index.end())
-        collect(it->second);
-    } else if (op == ">") {
-      auto it = ordered_index.upper_bound(target);
-      for (; it != ordered_index.end(); ++it)
-        collect(it->second);
-    } else if (op == ">=") {
-      auto it = ordered_index.lower_bound(target);
-      for (; it != ordered_index.end(); ++it)
-        collect(it->second);
-    } else if (op == "<") {
-      for (auto it = ordered_index.begin();
-           it != ordered_index.lower_bound(target); ++it) {
-        collect(it->second);
-      }
-    } else if (op == "<=") {
-      for (auto it = ordered_index.begin();
-           it != ordered_index.upper_bound(target); ++it) {
-        collect(it->second);
+    for (size_t s = 0; s < NUM_SHARDS; ++s) {
+      std::shared_lock<std::shared_mutex> lk(shards[s].mtx);
+      const auto &ordered_index = shards[s].ordered_index;
+      if (op == "=") {
+        auto it = ordered_index.find(target);
+        if (it != ordered_index.end())
+          collect(it->second);
+      } else if (op == ">") {
+        auto it = ordered_index.upper_bound(target);
+        for (; it != ordered_index.end(); ++it)
+          collect(it->second);
+      } else if (op == ">=") {
+        auto it = ordered_index.lower_bound(target);
+        for (; it != ordered_index.end(); ++it)
+          collect(it->second);
+      } else if (op == "<") {
+        for (auto it = ordered_index.begin();
+             it != ordered_index.lower_bound(target); ++it) {
+          collect(it->second);
+        }
+      } else if (op == "<=") {
+        for (auto it = ordered_index.begin();
+             it != ordered_index.upper_bound(target); ++it) {
+          collect(it->second);
+        }
       }
     }
 
@@ -841,6 +943,9 @@ public:
   std::vector<std::shared_ptr<Row>> rows;
   std::vector<uint32_t>
       free_row_slots; // Deleted slot recycling stack
+  static constexpr size_t NUM_ROW_STRIPES = 64;
+  mutable std::shared_mutex rows_vec_mtx;
+  mutable std::array<std::shared_mutex, NUM_ROW_STRIPES> row_stripes;
 
   Table(const std::string &tbl_name, uint32_t id)
       : name(tbl_name), table_id(id) {}
@@ -1147,7 +1252,7 @@ class DbEngine {
 private:
   MemoryTracker tracker;
   std::unordered_map<std::string, std::unique_ptr<Table>> catalog;
-  std::recursive_mutex engine_mtx;
+  mutable std::shared_mutex catalog_mtx;
   WriteAheadLog wal;
   std::atomic<uint64_t> current_tx_id{1};
   TxContext active_tx;
@@ -1199,13 +1304,15 @@ public:
   }
 
   void reset(bool reseed = true) {
-    std::lock_guard<std::recursive_mutex> lock(engine_mtx);
-    MemoryTracker::Scoped scope(&tracker);
-    catalog.clear();
-    wal.reset();
-    active_tx.active = false;
-    active_tx.wal_commands.clear();
-    current_tx_id.store(1);
+    {
+      std::unique_lock<std::shared_mutex> lock(catalog_mtx);
+      MemoryTracker::Scoped scope(&tracker);
+      catalog.clear();
+      wal.reset();
+      active_tx.active = false;
+      active_tx.wal_commands.clear();
+      current_tx_id.store(1);
+    }
     if (reseed) {
       seedDefaultCatalog();
     }
@@ -1214,7 +1321,6 @@ public:
   // Execution Engine & Grammar Parser
 
   QueryResult executeBatch(const std::string &sql) {
-    std::lock_guard<std::recursive_mutex> lock(engine_mtx);
     MemoryTracker::Scoped scope(&tracker);
     QueryResult combined;
     auto tokens = tokenizeSql(sql);
@@ -1264,7 +1370,7 @@ public:
       pos++;
       if (pos < tokens.size() && tokens[pos].type == TokenType::SEMICOLON)
         pos++;
-      std::lock_guard<std::recursive_mutex> lock(engine_mtx);
+      std::unique_lock<std::shared_mutex> lock(catalog_mtx);
       if (active_tx.active) {
         res.ok = false;
         res.error = "Error: cannot start a transaction within a transaction";
@@ -1283,7 +1389,7 @@ public:
       pos++;
       if (pos < tokens.size() && tokens[pos].type == TokenType::SEMICOLON)
         pos++;
-      std::lock_guard<std::recursive_mutex> lock(engine_mtx);
+      std::unique_lock<std::shared_mutex> lock(catalog_mtx);
       if (!active_tx.active) {
         res.ok = false;
         res.error = "Error: cannot commit - no transaction is active";
@@ -1301,7 +1407,7 @@ public:
       pos++;
       if (pos < tokens.size() && tokens[pos].type == TokenType::SEMICOLON)
         pos++;
-      std::lock_guard<std::recursive_mutex> lock(engine_mtx);
+      std::unique_lock<std::shared_mutex> lock(catalog_mtx);
       if (!active_tx.active) {
         res.ok = false;
         res.error = "Error: cannot rollback - no transaction is active";
@@ -1411,7 +1517,7 @@ public:
     std::string tbl_name = tokens[pos].text;
     pos++;
 
-    std::lock_guard<std::recursive_mutex> lock(engine_mtx);
+    std::unique_lock<std::shared_mutex> lock(catalog_mtx);
 
     // Overwrite Prevention
     if (catalog.find(tbl_name) != catalog.end()) {
@@ -1575,7 +1681,7 @@ public:
     if (pos < tokens.size() && tokens[pos].type == TokenType::SEMICOLON)
       pos++;
 
-    std::lock_guard<std::recursive_mutex> lock(engine_mtx);
+    std::unique_lock<std::shared_mutex> lock(catalog_mtx);
     auto it = catalog.find(tbl_name);
     if (it == catalog.end()) {
       if (if_exists) {
@@ -1631,7 +1737,7 @@ public:
     std::string tbl_name = tokens[pos].text;
     pos++;
 
-    std::lock_guard<std::recursive_mutex> lock(engine_mtx);
+    std::unique_lock<std::shared_mutex> lock(catalog_mtx);
     auto it = catalog.find(tbl_name);
     if (it == catalog.end()) {
       res.ok = false;
@@ -1740,7 +1846,7 @@ public:
     std::string tbl_name = tokens[pos].text;
     pos++;
 
-    std::lock_guard<std::recursive_mutex> lock(engine_mtx);
+    std::shared_lock<std::shared_mutex> lock(catalog_mtx);
     auto it = catalog.find(tbl_name);
     if (it == catalog.end()) {
       res.ok = false;
@@ -1885,8 +1991,7 @@ public:
       if ((col.is_primary_key || col.is_unique) && !rc.is_null &&
           !rc.vals.empty()) {
         const Value &pk_val = rc.vals[0];
-        PooledValue *existing = table.pools[c]->find(pk_val);
-        if (existing && existing->ref_count.load() > 0) {
+        if (table.pools[c]->hasRowIds(pk_val)) {
           res.ok = false;
           res.logs.push_back(
               "[TRIGGER] Constraint check failed: UNIQUE constraint on " +
@@ -1951,8 +2056,7 @@ public:
           return res;
         }
         size_t ref_col_idx = ref_col_it->second;
-        PooledValue *ref_pv = ref_table.pools[ref_col_idx]->find(fk_val);
-        if (!ref_pv || ref_pv->ref_count.load() == 0) {
+        if (!ref_table.pools[ref_col_idx]->hasRowIds(fk_val)) {
           res.ok = false;
           res.logs.push_back(
               "[TRIGGER] Constraint check failed: FOREIGN KEY constraint " +
@@ -1969,7 +2073,10 @@ public:
                        "NULL, UNIQUE, FOREIGN KEY, NO_INTRA_DUPLICATE.");
 
     // All constraints passed! Allocate row slot
+    std::unique_lock<std::shared_mutex> rvl_ins(table.rows_vec_mtx);
     auto new_row = table.allocateRowSlot(active_tx.tx_id);
+    std::unique_lock<std::shared_mutex> rsl_ins(
+        table.row_stripes[new_row->row_id & (Table::NUM_ROW_STRIPES - 1)]);
 
     for (size_t c = 0; c < table.columns.size(); ++c) {
       const auto &col = table.columns[c];
@@ -2019,7 +2126,7 @@ public:
     std::string tbl_name = tokens[pos].text;
     pos++;
 
-    std::lock_guard<std::recursive_mutex> lock(engine_mtx);
+    std::shared_lock<std::shared_mutex> lock(catalog_mtx);
     auto it = catalog.find(tbl_name);
     if (it == catalog.end()) {
       res.ok = false;
@@ -2136,14 +2243,13 @@ public:
       if (w_col_it != table.col_map.end()) {
         size_t w_idx = w_col_it->second;
         if (where_op == "=" || where_op == "CONTAINS") {
-          PooledValue *pv = table.pools[w_idx]->find(where_val);
-          if (pv)
-            matching_row_ids = pv->row_ids;
+          matching_row_ids = table.pools[w_idx]->findRowIdsCopy(where_val);
         } else {
           matching_row_ids = table.pools[w_idx]->findRange(where_op, where_val);
         }
       }
     } else {
+      std::shared_lock<std::shared_mutex> rvl(table.rows_vec_mtx);
       for (const auto &r : table.rows) {
         if (r && !r->is_deleted)
           matching_row_ids.push_back(r->row_id);
@@ -2151,10 +2257,13 @@ public:
     }
 
     size_t count_updated = 0;
+    std::shared_lock<std::shared_mutex> rvl_upd(table.rows_vec_mtx);
     for (uint32_t r_id : matching_row_ids) {
       if (r_id >= table.rows.size() || !table.rows[r_id] ||
           table.rows[r_id]->is_deleted)
         continue;
+      std::unique_lock<std::shared_mutex> rsl_upd(
+          table.row_stripes[r_id & (Table::NUM_ROW_STRIPES - 1)]);
       Row &row = *table.rows[r_id];
       if (set_col_idx >= row.cells.size())
         continue;
@@ -2246,7 +2355,7 @@ public:
     std::string tbl_name = tokens[pos].text;
     pos++;
 
-    std::lock_guard<std::recursive_mutex> lock(engine_mtx);
+    std::shared_lock<std::shared_mutex> lock(catalog_mtx);
     auto it = catalog.find(tbl_name);
     if (it == catalog.end()) {
       res.ok = false;
@@ -2290,11 +2399,10 @@ public:
       auto w_col_it = table.col_map.find(where_col);
       if (w_col_it != table.col_map.end()) {
         size_t w_idx = w_col_it->second;
-        PooledValue *pv = table.pools[w_idx]->find(where_val);
-        if (pv)
-          rows_to_delete = pv->row_ids;
+        rows_to_delete = table.pools[w_idx]->findRowIdsCopy(where_val);
       }
     } else {
+      std::shared_lock<std::shared_mutex> rvl(table.rows_vec_mtx);
       for (const auto &r : table.rows) {
         if (r && !r->is_deleted)
           rows_to_delete.push_back(r->row_id);
@@ -2302,10 +2410,13 @@ public:
     }
 
     // Check Foreign Key RestrictDelete constraints
+    std::unique_lock<std::shared_mutex> rvl_del(table.rows_vec_mtx);
     for (uint32_t r_id : rows_to_delete) {
       if (r_id >= table.rows.size() || !table.rows[r_id] ||
           table.rows[r_id]->is_deleted)
         continue;
+      std::unique_lock<std::shared_mutex> rsl(
+          table.row_stripes[r_id & (Table::NUM_ROW_STRIPES - 1)]);
       Row &del_row = *table.rows[r_id];
 
       for (size_t c = 0; c < table.columns.size(); ++c) {
@@ -2317,8 +2428,7 @@ public:
             Table &other_t = *pair.second;
             for (size_t oc = 0; oc < other_t.columns.size(); ++oc) {
               if (other_t.columns[oc].references_table == tbl_name) {
-                PooledValue *fk_ref = other_t.pools[oc]->find(pk_val);
-                if (fk_ref && fk_ref->ref_count.load() > 0) {
+                if (other_t.pools[oc]->hasRowIds(pk_val)) {
                   if (other_t.columns[oc].on_delete_cascade) {
                     // Cascade delete
                     res.logs.push_back(
@@ -2411,7 +2521,7 @@ public:
     std::string tbl_name = tokens[pos].text;
     pos++;
 
-    std::lock_guard<std::recursive_mutex> lock(engine_mtx);
+    std::shared_lock<std::shared_mutex> lock(catalog_mtx);
     auto it = catalog.find(tbl_name);
     if (it == catalog.end()) {
       res.ok = false;
@@ -2528,57 +2638,81 @@ public:
         }
       }
       if (all_hash_eq) {
-        std::vector<const std::vector<uint32_t> *> lists;
-        lists.reserve(where_preds.size());
-        bool short_circuit_empty = false;
-        for (const auto &wp : where_preds) {
-          auto col_it = table.col_map.find(wp.col);
-          if (col_it == table.col_map.end()) {
-            short_circuit_empty = true;
+        // Check if all predicates target the same column (can use atomic multi-shard intersectValues)
+        bool same_col = true;
+        for (size_t i = 1; i < where_preds.size(); ++i) {
+          if (where_preds[i].col != where_preds[0].col) {
+            same_col = false;
             break;
           }
-          PooledValue *pv = table.pools[col_it->second]->find(wp.val);
-          if (!pv || pv->row_ids.empty()) {
-            short_circuit_empty = true;
-            break;
-          }
-          lists.push_back(&pv->row_ids);
         }
-        if (!short_circuit_empty) {
-          matched_row_ids = gallopIntersectLists(lists);
+        auto col0_it = table.col_map.find(where_preds[0].col);
+        if (same_col && col0_it != table.col_map.end()) {
+          std::vector<Value> vals;
+          vals.reserve(where_preds.size());
+          for (const auto &wp : where_preds)
+            vals.push_back(wp.val);
+          matched_row_ids = table.pools[col0_it->second]->intersectValues(vals);
+        } else {
+          std::vector<std::vector<uint32_t>> copied_lists;
+          std::vector<const std::vector<uint32_t> *> lists;
+          copied_lists.reserve(where_preds.size());
+          lists.reserve(where_preds.size());
+          bool short_circuit_empty = false;
           for (const auto &wp : where_preds) {
-            if (!wp.has_meta)
-              continue;
             auto col_it = table.col_map.find(wp.col);
             if (col_it == table.col_map.end()) {
-              matched_row_ids.clear();
+              short_circuit_empty = true;
               break;
             }
-            size_t col_idx = col_it->second;
-            std::vector<uint32_t> filtered;
-            filtered.reserve(matched_row_ids.size());
-            for (uint32_t rid : matched_row_ids) {
-              if (rid < table.rows.size() && table.rows[rid] &&
-                  !table.rows[rid]->is_deleted &&
-                  col_idx < table.rows[rid]->cells.size()) {
-                const Cell &cell = table.rows[rid]->cells[col_idx];
-                const EdgeSlot *s = cell.slots();
-                for (uint16_t i = 0; i < cell.count; ++i) {
-                  if (s[i].target && valuesEqual(s[i].target->data, wp.val) &&
-                      matchMeta(s[i].meta, wp.meta_op, wp.meta_val)) {
-                    filtered.push_back(rid);
-                    break;
-                  }
+            copied_lists.push_back(
+                table.pools[col_it->second]->findRowIdsCopy(wp.val));
+            if (copied_lists.back().empty()) {
+              short_circuit_empty = true;
+              break;
+            }
+          }
+          if (!short_circuit_empty) {
+            for (const auto &cl : copied_lists)
+              lists.push_back(&cl);
+            matched_row_ids = gallopIntersectLists(lists);
+          }
+        }
+        for (const auto &wp : where_preds) {
+          if (!wp.has_meta)
+            continue;
+          auto col_it = table.col_map.find(wp.col);
+          if (col_it == table.col_map.end()) {
+            matched_row_ids.clear();
+            break;
+          }
+          size_t col_idx = col_it->second;
+          std::vector<uint32_t> filtered;
+          filtered.reserve(matched_row_ids.size());
+          std::shared_lock<std::shared_mutex> rvl(table.rows_vec_mtx);
+          for (uint32_t rid : matched_row_ids) {
+            std::shared_lock<std::shared_mutex> rsl(
+                table.row_stripes[rid & (Table::NUM_ROW_STRIPES - 1)]);
+            if (rid < table.rows.size() && table.rows[rid] &&
+                !table.rows[rid]->is_deleted &&
+                col_idx < table.rows[rid]->cells.size()) {
+              const Cell &cell = table.rows[rid]->cells[col_idx];
+              const EdgeSlot *s = cell.slots();
+              for (uint16_t i = 0; i < cell.count; ++i) {
+                if (s[i].target && valuesEqual(s[i].target->data, wp.val) &&
+                    matchMeta(s[i].meta, wp.meta_op, wp.meta_val)) {
+                  filtered.push_back(rid);
+                  break;
                 }
               }
             }
-            matched_row_ids.swap(filtered);
           }
-          res.logs.push_back("[INDEX HIT] Accelerated " +
-                             std::to_string(where_preds.size()) +
-                             "-way query via galloping intersection (size=" +
-                             std::to_string(matched_row_ids.size()) + ")");
+          matched_row_ids.swap(filtered);
         }
+        res.logs.push_back("[INDEX HIT] Accelerated " +
+                           std::to_string(where_preds.size()) +
+                           "-way query via galloping intersection (size=" +
+                           std::to_string(matched_row_ids.size()) + ")");
       } else {
         bool first_pred = true;
         for (const auto &wp : where_preds) {
@@ -2587,25 +2721,33 @@ public:
           if (col_it != table.col_map.end()) {
             size_t col_idx = col_it->second;
             if (wp.op == "CONTAINS" || wp.op == "=") {
-              PooledValue *pv = table.pools[col_idx]->find(wp.val);
-              if (pv)
-                pred_ids = pv->row_ids;
+              pred_ids = table.pools[col_idx]->findRowIdsCopy(wp.val);
             } else if (wp.op == ">" || wp.op == ">=" || wp.op == "<" ||
                        wp.op == "<=") {
               pred_ids = table.pools[col_idx]->findRange(wp.op, wp.val);
               std::sort(pred_ids.begin(), pred_ids.end());
             } else if (wp.op == "IS_NULL") {
+              std::shared_lock<std::shared_mutex> rvl(table.rows_vec_mtx);
               for (const auto &r : table.rows) {
-                if (r && !r->is_deleted && col_idx < r->cells.size() &&
-                    r->cells[col_idx].state == CELL_NULL) {
-                  pred_ids.push_back(r->row_id);
+                if (r) {
+                  std::shared_lock<std::shared_mutex> rsl(
+                      table.row_stripes[r->row_id & (Table::NUM_ROW_STRIPES - 1)]);
+                  if (!r->is_deleted && col_idx < r->cells.size() &&
+                      r->cells[col_idx].state == CELL_NULL) {
+                    pred_ids.push_back(r->row_id);
+                  }
                 }
               }
             } else if (wp.op == "IS_NOT_NULL") {
+              std::shared_lock<std::shared_mutex> rvl(table.rows_vec_mtx);
               for (const auto &r : table.rows) {
-                if (r && !r->is_deleted && col_idx < r->cells.size() &&
-                    r->cells[col_idx].state != CELL_NULL) {
-                  pred_ids.push_back(r->row_id);
+                if (r) {
+                  std::shared_lock<std::shared_mutex> rsl(
+                      table.row_stripes[r->row_id & (Table::NUM_ROW_STRIPES - 1)]);
+                  if (!r->is_deleted && col_idx < r->cells.size() &&
+                      r->cells[col_idx].state != CELL_NULL) {
+                    pred_ids.push_back(r->row_id);
+                  }
                 }
               }
             }
@@ -2623,6 +2765,7 @@ public:
         }
       }
     } else {
+      std::shared_lock<std::shared_mutex> rvl(table.rows_vec_mtx);
       for (const auto &r : table.rows) {
         if (r && !r->is_deleted)
           matched_row_ids.push_back(r->row_id);
@@ -2643,37 +2786,42 @@ public:
       headers.push_back(c.name);
 
     std::vector<std::vector<std::string>> grid;
-    for (uint32_t rid : matched_row_ids) {
-      if (rid >= table.rows.size() || !table.rows[rid] ||
-          table.rows[rid]->is_deleted)
-        continue;
-      const auto &r = *table.rows[rid];
-      std::vector<std::string> row_vals;
-      for (size_t c = 0; c < table.columns.size(); ++c) {
-        if (c >= r.cells.size() || r.cells[c].state == CELL_NULL) {
-          row_vals.push_back("NULL");
-        } else if (r.cells[c].state == CELL_EMPTY_LIST) {
-          row_vals.push_back("[]");
-        } else {
-          if (table.columns[c].is_multi) {
-            std::string m = "[";
-            for (size_t i = 0; i < r.cells[c].count; ++i) {
-              m += valueToString(r.cells[c].targetAt(i)->data);
-              if (i + 1 < r.cells[c].count)
-                m += ", ";
-            }
-            m += "]";
-            row_vals.push_back(m);
+    {
+      std::shared_lock<std::shared_mutex> rvl_proj(table.rows_vec_mtx);
+      for (uint32_t rid : matched_row_ids) {
+        std::shared_lock<std::shared_mutex> rsl_proj(
+            table.row_stripes[rid & (Table::NUM_ROW_STRIPES - 1)]);
+        if (rid >= table.rows.size() || !table.rows[rid] ||
+            table.rows[rid]->is_deleted)
+          continue;
+        const auto &r = *table.rows[rid];
+        std::vector<std::string> row_vals;
+        for (size_t c = 0; c < table.columns.size(); ++c) {
+          if (c >= r.cells.size() || r.cells[c].state == CELL_NULL) {
+            row_vals.push_back("NULL");
+          } else if (r.cells[c].state == CELL_EMPTY_LIST) {
+            row_vals.push_back("[]");
           } else {
-            if (r.cells[c].count > 0) {
-              row_vals.push_back(valueToString(r.cells[c].targetAt(0)->data));
+            if (table.columns[c].is_multi) {
+              std::string m = "[";
+              for (size_t i = 0; i < r.cells[c].count; ++i) {
+                m += valueToString(r.cells[c].targetAt(i)->data);
+                if (i + 1 < r.cells[c].count)
+                  m += ", ";
+              }
+              m += "]";
+              row_vals.push_back(m);
             } else {
-              row_vals.push_back("NULL");
+              if (r.cells[c].count > 0) {
+                row_vals.push_back(valueToString(r.cells[c].targetAt(0)->data));
+              } else {
+                row_vals.push_back("NULL");
+              }
             }
           }
         }
+        grid.push_back(std::move(row_vals));
       }
-      grid.push_back(std::move(row_vals));
     }
 
     std::ostringstream out;
@@ -2790,7 +2938,55 @@ public:
                                  const std::vector<Token> &tokens,
                                  size_t &pos) {
     QueryResult res;
-    std::lock_guard<std::recursive_mutex> lock(engine_mtx);
+
+    if (cmd == "CHECKPOINT") {
+      createCheckpoint();
+      res.logs.push_back(
+          "[CHECKPOINT] Pointer-swizzled checkpoint written to " +
+          checkpoint_file);
+      return res;
+    }
+
+    if (cmd == "RECOVER") {
+      bool ok = crashAndRecover();
+      res.ok = ok;
+      if (!ok) {
+        res.error = "Recovery failed: no checkpoint found";
+      } else {
+        res.logs.push_back(
+            "[CRASH RECOVERY] RAM wiped. Fresh pointers reconstructed from " +
+            checkpoint_file);
+      }
+      return res;
+    }
+
+    if (cmd == "BACKUP") {
+      createCheckpoint();
+      res.logs.push_back("Backup completed: checkpoint db.ckpt written.");
+      return res;
+    }
+
+    if (cmd == "MODE") {
+      std::unique_lock<std::shared_mutex> lock(catalog_mtx);
+      if (pos >= tokens.size() || tokens[pos].type == TokenType::SEMICOLON) {
+        res.logs.push_back("current output mode: " + current_mode);
+        return res;
+      }
+      std::string mode_str = toLower(tokens[pos].text);
+      pos++;
+      if (mode_str != "csv" && mode_str != "box" && mode_str != "column" &&
+          mode_str != "table" && mode_str != "json" && mode_str != "list") {
+        res.ok = false;
+        res.error =
+            "Error: mode should be one of: box, column, csv, json, list, table";
+        return res;
+      }
+      current_mode = mode_str;
+      res.logs.push_back("Output mode set to " + mode_str);
+      return res;
+    }
+
+    std::shared_lock<std::shared_mutex> lock(catalog_mtx);
 
     if (cmd == "TABLES") {
       std::string out = "Active Tables in Catalog:\n";
@@ -2858,7 +3054,7 @@ public:
         Table &t = *pair.second;
         size_t total_pooled = 0;
         for (const auto &p : t.pools)
-          total_pooled += p->hash_index.size();
+          total_pooled += p->totalUniqueCount();
         oss << "Table [" << t.name << "]: " << total_pooled
             << " unique pooled values, " << t.free_row_slots.size()
             << " recycled row slots\n";
@@ -2906,10 +3102,10 @@ public:
       for (const auto &pair : catalog) {
         Table &t = *pair.second;
         for (size_t c = 0; c < t.columns.size(); ++c) {
+          size_t cnt = t.pools[c]->totalUniqueCount();
           out += "  &bull; " + t.name + "." + t.columns[c].name +
-                 " [Hash: " + std::to_string(t.pools[c]->hash_index.size()) +
-                 " entries | Ordered: " +
-                 std::to_string(t.pools[c]->ordered_index.size()) +
+                 " [Hash: " + std::to_string(cnt) +
+                 " entries | Ordered: " + std::to_string(cnt) +
                  " entries]\n";
         }
       }
@@ -3035,7 +3231,7 @@ public:
   // Checkpoint with Pointer Swizzling & Crash Recovery
 
   bool createCheckpoint() {
-    std::lock_guard<std::recursive_mutex> lock(engine_mtx);
+    std::unique_lock<std::shared_mutex> lock(catalog_mtx);
     std::ofstream ofs(checkpoint_file, std::ios::binary);
     if (!ofs.is_open())
       return false;
@@ -3072,18 +3268,17 @@ public:
       // Pool values with swizzled ValueID
       for (size_t c = 0; c < t.columns.size(); ++c) {
         ColumnPool &pool = *t.pools[c];
-        uint32_t pool_size = static_cast<uint32_t>(pool.hash_index.size());
+        uint32_t pool_size = static_cast<uint32_t>(pool.totalUniqueCount());
         ofs.write(reinterpret_cast<const char *>(&pool_size),
                   sizeof(pool_size));
-        for (const auto &kv : pool.hash_index) {
-          PooledValue *pv = kv.second;
+        pool.forEachValue([&](PooledValue *pv) {
           ofs.write(reinterpret_cast<const char *>(&pv->value_id),
                     sizeof(pv->value_id));
           std::string val_str = valueToString(pv->data);
           uint32_t val_len = static_cast<uint32_t>(val_str.size());
           ofs.write(reinterpret_cast<const char *>(&val_len), sizeof(val_len));
           ofs.write(val_str.data(), val_len);
-        }
+        });
       }
 
       // Rows with swizzled pointers (Cell -> ValueID[])
@@ -3119,7 +3314,7 @@ public:
   }
 
   bool crashAndRecover() {
-    std::lock_guard<std::recursive_mutex> lock(engine_mtx);
+    std::unique_lock<std::shared_mutex> lock(catalog_mtx);
     MemoryTracker::Scoped scope(&tracker);
     // Wipe RAM entirely
     catalog.clear();
@@ -3128,6 +3323,7 @@ public:
     // Recover from checkpoint
     std::ifstream ifs(checkpoint_file, std::ios::binary);
     if (!ifs.is_open()) {
+      lock.unlock();
       seedDefaultCatalog();
       return false;
     }
@@ -3187,13 +3383,7 @@ public:
           }
 
           // Fresh allocation at new ASLR address in SlabArena!
-          PooledValue *fresh_pv = table->pools[c]->arena.alloc(v_id, val);
-          fresh_pv->ref_count.store(0); // will be incremented on row attachment
-          table->pools[c]->hash_index[val] = fresh_pv;
-          table->pools[c]->ordered_index[val] = fresh_pv;
-          if (v_id >= table->pools[c]->next_value_id) {
-            table->pools[c]->next_value_id = v_id + 1;
-          }
+          PooledValue *fresh_pv = table->pools[c]->allocRecovered(v_id, val);
           col_id_to_pv[c][v_id] = fresh_pv;
         }
       }
@@ -3270,7 +3460,7 @@ public:
   // JSON Serialization for Web UI
 
   std::string generateCatalogJson(const QueryResult &qres) {
-    std::lock_guard<std::recursive_mutex> lock(engine_mtx);
+    std::shared_lock<std::shared_mutex> lock(catalog_mtx);
     std::ostringstream ss;
     ss << "{\n";
     ss << "  \"ok\": " << (qres.ok ? "true" : "false") << ",\n";
@@ -3298,10 +3488,10 @@ public:
           total_cells += r->cells.size();
       }
       for (const auto &p : t.pools) {
-        total_pooled_values += p->hash_index.size();
-        for (const auto &kv : p->hash_index) {
-          active_refs_sum += kv.second->ref_count.load();
-        }
+        total_pooled_values += p->totalUniqueCount();
+        p->forEachValue([&](PooledValue *pv) {
+          active_refs_sum += pv->ref_count.load(std::memory_order_relaxed);
+        });
       }
     }
 
@@ -3372,9 +3562,9 @@ public:
         const auto &col = t.columns[c];
         ColumnPool &pool = *t.pools[c];
         ss << "        \"" << escapeJson(col.name) << "\": [\n";
+        size_t pool_cnt = pool.totalUniqueCount();
         size_t p_i = 0;
-        for (const auto &kv : pool.hash_index) {
-          PooledValue *pv = kv.second;
+        pool.forEachValue([&](PooledValue *pv) {
           ss << "          {\n";
           ss << "            \"value_id\": " << pv->value_id << ",\n";
           ss << "            \"addr\": \"" << pv->addrHex() << "\",\n";
@@ -3386,9 +3576,8 @@ public:
             ss << pv->row_ids[ri] << (ri + 1 < pv->row_ids.size() ? ", " : "");
           }
           ss << "]\n";
-          ss << "          }" << (++p_i < pool.hash_index.size() ? "," : "")
-             << "\n";
-        }
+          ss << "          }" << (++p_i < pool_cnt ? "," : "") << "\n";
+        });
         ss << "        ]" << (c + 1 < t.columns.size() ? "," : "") << "\n";
       }
       ss << "      },\n";
@@ -3473,12 +3662,12 @@ public:
 
   size_t poolUniqueCount(const std::string &tbl_name,
                          const std::string &col_name) {
-    std::lock_guard<std::recursive_mutex> lock(engine_mtx);
+    std::shared_lock<std::shared_mutex> lock(catalog_mtx);
     if (tbl_name.empty()) {
       size_t total = 0;
       for (const auto &kv : catalog) {
         for (const auto &p : kv.second->pools) {
-          total += p->hash_index.size();
+          total += p->totalUniqueCount();
         }
       }
       return total;
@@ -3490,20 +3679,20 @@ public:
     if (col_name.empty()) {
       size_t total = 0;
       for (const auto &p : tbl.pools) {
-        total += p->hash_index.size();
+        total += p->totalUniqueCount();
       }
       return total;
     }
     auto cit = tbl.col_map.find(col_name);
     if (cit == tbl.col_map.end())
       return 0;
-    return tbl.pools[cit->second]->hash_index.size();
+    return tbl.pools[cit->second]->totalUniqueCount();
   }
 
   bool insertTagsFast(const std::string &tbl_name, const std::string &col_name,
                       uint32_t row_id, const int64_t *tags,
                       const uint64_t *metas, size_t n, std::string &err_out) {
-    std::lock_guard<std::recursive_mutex> lock(engine_mtx);
+    std::shared_lock<std::shared_mutex> lock(catalog_mtx);
     MemoryTracker::Scoped scope(&tracker);
     auto tit = catalog.find(tbl_name);
     if (tit == catalog.end()) {
@@ -3530,17 +3719,39 @@ public:
     new_row->col_count = static_cast<uint16_t>(tbl.columns.size());
     new_row->cells.resize(tbl.columns.size());
 
+    // Pre-validate intra-cell duplicates before locking/interning
+    if (n > 0) {
+      std::unordered_set<int64_t> seen;
+      seen.reserve(n);
+      for (size_t i = 0; i < n; ++i) {
+        if (!seen.insert(tags[i]).second) {
+          err_out = "duplicate value in multivalued cell: " +
+                    std::to_string(tags[i]);
+          return false;
+        }
+      }
+    }
+
+    // Acquire RowStripeLock (after ensuring tbl.rows capacity under rows_vec_mtx)
+    {
+      std::unique_lock<std::shared_mutex> rvl(tbl.rows_vec_mtx);
+      if (row_id >= tbl.rows.size()) {
+        tbl.rows.resize(row_id + 1);
+      }
+    }
+    std::shared_lock<std::shared_mutex> rvl(tbl.rows_vec_mtx);
+    std::unique_lock<std::shared_mutex> rsl(
+        tbl.row_stripes[row_id & (Table::NUM_ROW_STRIPES - 1)]);
+
     // Populate `id` column if present and different from `tag_col_idx`
     auto id_it = tbl.col_map.find("id");
     if (id_it != tbl.col_map.end() && id_it->second != tag_col_idx) {
       size_t id_idx = id_it->second;
       Value id_val = static_cast<int64_t>(row_id);
       if (tbl.columns[id_idx].is_primary_key || tbl.columns[id_idx].is_unique) {
-        if (auto *existing = tbl.pools[id_idx]->find(id_val)) {
-          if (!existing->row_ids.empty()) {
-            err_out = "duplicate primary/unique key id=" + std::to_string(row_id);
-            return false;
-          }
+        if (tbl.pools[id_idx]->hasRowIds(id_val)) {
+          err_out = "duplicate primary/unique key id=" + std::to_string(row_id);
+          return false;
         }
       }
       new_row->cells[id_idx].allocate(1);
@@ -3554,24 +3765,6 @@ public:
     if (n == 0) {
       tcell.state = CELL_EMPTY_LIST;
     } else {
-      std::unordered_set<int64_t> seen;
-      seen.reserve(n);
-      for (size_t i = 0; i < n; ++i) {
-        if (!seen.insert(tags[i]).second) {
-          // Release id cell if already interned
-          if (id_it != tbl.col_map.end() && id_it->second != tag_col_idx) {
-            size_t id_idx = id_it->second;
-            for (uint16_t k = 0; k < new_row->cells[id_idx].count; ++k) {
-              tbl.pools[id_idx]->release(new_row->cells[id_idx].targetAt(k),
-                                         row_id);
-            }
-            new_row->cells[id_idx].freeStorage();
-          }
-          err_out = "duplicate value in multivalued cell: " +
-                    std::to_string(tags[i]);
-          return false;
-        }
-      }
       tcell.allocate(static_cast<uint16_t>(n));
       for (size_t i = 0; i < n; ++i) {
         bool is_new = false;
@@ -3582,9 +3775,6 @@ public:
       tcell.state = CELL_POPULATED;
     }
 
-    if (row_id >= tbl.rows.size()) {
-      tbl.rows.resize(row_id + 1);
-    }
     tbl.rows[row_id] = std::move(new_row);
     return true;
   }
@@ -3592,7 +3782,7 @@ public:
   bool appendTagFast(const std::string &tbl_name, const std::string &col_name,
                      uint32_t row_id, int64_t tag, uint64_t meta,
                      std::string &err_out) {
-    std::lock_guard<std::recursive_mutex> lock(engine_mtx);
+    std::shared_lock<std::shared_mutex> lock(catalog_mtx);
     MemoryTracker::Scoped scope(&tracker);
     auto tit = catalog.find(tbl_name);
     if (tit == catalog.end()) {
@@ -3606,6 +3796,9 @@ public:
       return false;
     }
     size_t col_idx = cit->second;
+    std::shared_lock<std::shared_mutex> rvl(tbl.rows_vec_mtx);
+    std::unique_lock<std::shared_mutex> rsl(
+        tbl.row_stripes[row_id & (Table::NUM_ROW_STRIPES - 1)]);
     if (row_id >= tbl.rows.size() || !tbl.rows[row_id] ||
         tbl.rows[row_id]->is_deleted) {
       err_out = "row_id " + std::to_string(row_id) + " does not exist";
@@ -3626,7 +3819,7 @@ public:
 
   bool removeTagFast(const std::string &tbl_name, const std::string &col_name,
                      uint32_t row_id, int64_t tag, std::string &err_out) {
-    std::lock_guard<std::recursive_mutex> lock(engine_mtx);
+    std::shared_lock<std::shared_mutex> lock(catalog_mtx);
     MemoryTracker::Scoped scope(&tracker);
     auto tit = catalog.find(tbl_name);
     if (tit == catalog.end()) {
@@ -3640,6 +3833,9 @@ public:
       return false;
     }
     size_t col_idx = cit->second;
+    std::shared_lock<std::shared_mutex> rvl(tbl.rows_vec_mtx);
+    std::unique_lock<std::shared_mutex> rsl(
+        tbl.row_stripes[row_id & (Table::NUM_ROW_STRIPES - 1)]);
     if (row_id >= tbl.rows.size() || !tbl.rows[row_id] ||
         tbl.rows[row_id]->is_deleted) {
       err_out = "row_id " + std::to_string(row_id) + " does not exist";
@@ -3668,7 +3864,7 @@ public:
                                           const int64_t *tags, size_t n,
                                           bool &ok_out,
                                           std::string &err_out) {
-    std::lock_guard<std::recursive_mutex> lock(engine_mtx);
+    std::shared_lock<std::shared_mutex> lock(catalog_mtx);
     ok_out = true;
     if (n == 0)
       return {};
@@ -3685,17 +3881,12 @@ public:
       err_out = "column '" + col_name + "' does not exist in '" + tbl_name + "'";
       return {};
     }
-    const ColumnPool &pool = *tbl.pools[cit->second];
-    std::vector<const std::vector<uint32_t> *> lists;
-    lists.reserve(n);
+    std::vector<Value> vals;
+    vals.reserve(n);
     for (size_t i = 0; i < n; ++i) {
-      PooledValue *pv = pool.find(static_cast<int64_t>(tags[i]));
-      if (!pv || pv->row_ids.empty()) {
-        return {};
-      }
-      lists.push_back(&pv->row_ids);
+      vals.push_back(static_cast<int64_t>(tags[i]));
     }
-    return gallopIntersectLists(lists);
+    return tbl.pools[cit->second]->intersectValues(vals);
   }
 };
 
@@ -3703,20 +3894,20 @@ public:
 
 struct cdb_handle {
   DbEngine engine;
-  std::string last_error;
-  bool has_error{false};
+  static inline thread_local std::string tl_last_error;
+  static inline thread_local bool tl_has_error{false};
 
   explicit cdb_handle(const char *data_dir)
       : engine(data_dir ? std::string(data_dir) : std::string(), false) {}
 
   void clearError() {
-    has_error = false;
-    last_error.clear();
+    tl_has_error = false;
+    tl_last_error.clear();
   }
 
   void setError(const std::string &err) {
-    has_error = true;
-    last_error = err;
+    tl_has_error = true;
+    tl_last_error = err;
   }
 };
 
@@ -3920,9 +4111,9 @@ size_t cdb_pool_unique_count(const cdb_t *db, const char *table,
 }
 
 const char *cdb_last_error(const cdb_t *db) {
-  if (!db || !db->has_error)
+  if (!db || !cdb_handle::tl_has_error)
     return nullptr;
-  return db->last_error.c_str();
+  return cdb_handle::tl_last_error.c_str();
 }
 
 char *cdb_exec_json(cdb_t *db, const char *sql, const char *mode) {
