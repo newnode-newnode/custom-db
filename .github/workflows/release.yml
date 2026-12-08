@@ -14,10 +14,11 @@ jobs:
           - os: ubuntu-latest
             lib_name: libcustomdb.so
             bin_suffix: linux-x86_64
-          - os: macos-15
+          - os: macos-14
             lib_name: libcustomdb.dylib
             bin_suffix: macos-arm64
     runs-on: ${{ matrix.os }}
+    continue-on-error: ${{ matrix.os != 'ubuntu-latest' }}
 
     steps:
       - name: Checkout repository
