@@ -33,10 +33,12 @@ jobs:
             ASAN_OPTIONS=detect_leaks=1 ./test_c_abi
             ASAN_OPTIONS=detect_leaks=1 ./test_differential
             ASAN_OPTIONS=detect_leaks=1 ./test_recovery
+            ASAN_OPTIONS=detect_leaks=1 ./test_phase1_durability
           else
             ./test_c_abi
             ./test_differential
             ./test_recovery
+            ./test_phase1_durability
           fi
 
       - name: Run ThreadSanitizer concurrency stress suite
