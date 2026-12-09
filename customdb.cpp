@@ -31,8 +31,13 @@
 
 // POSIX OS headers
 #include <fcntl.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
+
+static constexpr uint32_t CDB_FORMAT_VERSION = 1;
+static constexpr uint32_t CDB_WAL_MAGIC = 0x57424443U; // "CDBW"
+static constexpr char CDB_CKPT_MAGIC[4] = {'C', 'D', 'B', 'C'};
 
 // 1. Memory Tracker & OOM Protection (Per-Instance, Zero Mutable Globals)
 
@@ -435,6 +440,8 @@ enum WalOpType : uint8_t {
 };
 
 struct WalFrameHeader {
+  uint32_t magic{CDB_WAL_MAGIC};
+  uint32_t version{CDB_FORMAT_VERSION};
   uint64_t lsn{0};
   uint32_t crc32{0};
   uint32_t payload_len{0};
@@ -457,6 +464,8 @@ private:
   std::mutex wal_mtx;
   std::atomic<uint64_t> current_lsn{1};
   std::atomic<size_t> total_frames{0};
+  std::atomic<size_t> tail_truncations{0};
+  std::atomic<bool> suppress_append{false};
   std::vector<WalRecord> memory_wal_frames; // Cache for inspection API
 
 public:
@@ -511,6 +520,9 @@ public:
 
   uint64_t appendFrame(WalOpType op, uint64_t tx_id, const std::string &payload,
                        bool sync = false) {
+    if (suppress_append.load(std::memory_order_relaxed)) {
+      return current_lsn.load(std::memory_order_relaxed);
+    }
     std::lock_guard<std::mutex> lock(wal_mtx);
     uint64_t lsn = current_lsn.fetch_add(1);
 
@@ -555,8 +567,67 @@ public:
 
   uint64_t getLsn() const { return current_lsn.load(); }
   void setLsn(uint64_t next_lsn) { current_lsn.store(next_lsn); }
+  void setSuppressAppend(bool s) {
+    suppress_append.store(s, std::memory_order_relaxed);
+  }
   size_t getFrameCount() const { return total_frames.load(); }
+  size_t getTailTruncations() const { return tail_truncations.load(); }
+  void recordTailTruncation() { tail_truncations.fetch_add(1); }
   const std::string &getWalPath() const { return wal_path; }
+
+  void truncateFileTo(off_t valid_end) {
+    std::lock_guard<std::mutex> lock(wal_mtx);
+    if (wal_fd >= 0) {
+      close(wal_fd);
+      wal_fd = -1;
+    }
+    int fd = ::open(wal_path.c_str(), O_RDWR);
+    if (fd >= 0) {
+      if (ftruncate(fd, valid_end) == 0) {
+        fsync(fd);
+      }
+      close(fd);
+    }
+    wal_fd = ::open(wal_path.c_str(), O_CREAT | O_RDWR | O_APPEND, 0644);
+  }
+
+  void truncateAndKeepCheckpoint(uint64_t ckpt_lsn) {
+    std::lock_guard<std::mutex> lock(wal_mtx);
+    if (wal_fd >= 0) {
+      close(wal_fd);
+      wal_fd = -1;
+    }
+    std::string tmp_wal = wal_path + ".tmp";
+    int tfd = ::open(tmp_wal.c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0644);
+    if (tfd >= 0) {
+      std::string payload = "CHECKPOINT LSN=" + std::to_string(ckpt_lsn);
+      uint32_t crc = CRC32::calculate(
+          reinterpret_cast<const uint8_t *>(payload.data()), payload.size());
+      WalFrameHeader hdr;
+      hdr.lsn = ckpt_lsn;
+      hdr.crc32 = crc;
+      hdr.payload_len = static_cast<uint32_t>(payload.size());
+      hdr.op_type = static_cast<uint8_t>(WAL_OP_CHECKPOINT);
+      hdr.tx_id = 0;
+      bool ok = writeAll(tfd, &hdr, sizeof(hdr));
+      if (ok && !payload.empty()) {
+        ok = writeAll(tfd, payload.data(), payload.size());
+      }
+      if (ok) {
+        fsync(tfd);
+      }
+      close(tfd);
+      if (ok) {
+        ::rename(tmp_wal.c_str(), wal_path.c_str());
+      } else {
+        ::unlink(tmp_wal.c_str());
+      }
+    }
+    wal_fd = ::open(wal_path.c_str(), O_CREAT | O_RDWR | O_APPEND, 0644);
+    current_lsn.store(ckpt_lsn + 1);
+    total_frames.store(1);
+    memory_wal_frames.clear();
+  }
 
   std::vector<WalRecord> getFrames() {
     std::lock_guard<std::mutex> lock(wal_mtx);
@@ -1326,10 +1397,13 @@ private:
   MemoryTracker tracker;
   std::unordered_map<std::string, std::unique_ptr<Table>> catalog;
   mutable std::shared_mutex catalog_mtx;
-  WriteAheadLog wal;
   std::atomic<uint64_t> current_tx_id{1};
   TxContext active_tx;
+  std::string dir_path{"."};
   std::string checkpoint_file{"db.ckpt"};
+  std::string lock_file{"LOCK"};
+  int lock_fd{-1};
+  WriteAheadLog wal;
   bool replaying_wal{false};
 
   static std::string makePath(const std::string &dir, const std::string &file) {
@@ -1340,10 +1414,30 @@ private:
     return dir + "/" + file;
   }
 
-  static std::string makeWalPath(const std::string &dir) {
+  static int acquireDirLock(const std::string &dir) {
     if (!dir.empty()) {
       mkdir(dir.c_str(), 0755);
     }
+    std::string lpath = makePath(dir, "LOCK");
+    int fd = ::open(lpath.c_str(), O_CREAT | O_RDWR, 0644);
+    if (fd < 0) {
+      throw std::runtime_error("Failed to open lock file: " + lpath + " (" +
+                               strerror(errno) + ")");
+    }
+    if (::flock(fd, LOCK_EX | LOCK_NB) != 0) {
+      int saved = errno;
+      ::close(fd);
+      throw std::runtime_error(
+          "Database directory is already locked by another process: " + lpath +
+          " (" + strerror(saved) + ")");
+    }
+    // Clean up any stale temporary checkpoint/WAL files on startup
+    ::unlink(makePath(dir, "db.ckpt.tmp").c_str());
+    ::unlink(makePath(dir, "db.wal.tmp").c_str());
+    return fd;
+  }
+
+  static std::string makeWalPathLocked(const std::string &dir, int /*lock_fd*/) {
     return makePath(dir, "db.wal");
   }
 
@@ -1351,8 +1445,11 @@ public:
   std::string current_mode{"box"};
 
   explicit DbEngine(const std::string &data_dir = "", bool seed_default = true)
-      : wal(makeWalPath(data_dir)),
-        checkpoint_file(makePath(data_dir, "db.ckpt")) {
+      : dir_path(data_dir.empty() ? std::string(".") : data_dir),
+        checkpoint_file(makePath(data_dir, "db.ckpt")),
+        lock_file(makePath(data_dir, "LOCK")),
+        lock_fd(acquireDirLock(data_dir)),
+        wal(makeWalPathLocked(data_dir, lock_fd)) {
     MemoryTracker::Scoped scope(&tracker);
     if (seed_default) {
       seedDefaultCatalog();
@@ -1362,6 +1459,13 @@ public:
   ~DbEngine() {
     MemoryTracker::Scoped scope(&tracker);
     catalog.clear();
+    wal.flush();
+    wal.closeLog();
+    if (lock_fd >= 0) {
+      ::flock(lock_fd, LOCK_UN);
+      ::close(lock_fd);
+      lock_fd = -1;
+    }
   }
 
   void seedDefaultCatalog() {
@@ -3054,10 +3158,12 @@ public:
     }
 
     if (cmd == "RECOVER") {
-      bool ok = crashAndRecover();
+      std::string rec_err;
+      bool ok = crashAndRecover(&rec_err);
       res.ok = ok;
       if (!ok) {
-        res.error = "Recovery failed: no checkpoint found";
+        res.error = rec_err.empty() ? "Recovery failed: no checkpoint found"
+                                    : rec_err;
       } else {
         res.logs.push_back(
             "[CRASH RECOVERY] RAM wiped. Fresh pointers reconstructed from " +
@@ -3191,10 +3297,12 @@ public:
     }
 
     if (cmd == "RECOVER") {
-      bool ok = crashAndRecover();
+      std::string rec_err;
+      bool ok = crashAndRecover(&rec_err);
       res.ok = ok;
       if (!ok) {
-        res.error = "Recovery failed: no checkpoint found";
+        res.error = rec_err.empty() ? "Recovery failed: no checkpoint found"
+                                    : rec_err;
       } else {
         res.logs.push_back(
             "[CRASH RECOVERY] RAM wiped. Fresh pointers reconstructed from " +
@@ -3338,140 +3446,243 @@ public:
 
   bool createCheckpoint() {
     std::unique_lock<std::shared_mutex> lock(catalog_mtx);
-    std::ofstream ofs(checkpoint_file, std::ios::binary);
-    if (!ofs.is_open())
-      return false;
+    std::string tmp_ckpt = checkpoint_file + ".tmp";
 
-    uint64_t lsn = wal.getLsn();
-    ofs.write(reinterpret_cast<const char *>(&lsn), sizeof(lsn));
+    std::string buf;
+    buf.reserve(4096);
+    auto appendRaw = [&](const void *p, size_t n) {
+      buf.append(static_cast<const char *>(p), n);
+    };
+
+    uint64_t ckpt_lsn = wal.getLsn();
+    uint32_t ver = CDB_FORMAT_VERSION;
+    appendRaw(CDB_CKPT_MAGIC, 4);
+    appendRaw(&ver, sizeof(ver));
+    appendRaw(&ckpt_lsn, sizeof(ckpt_lsn));
 
     uint32_t table_count = static_cast<uint32_t>(catalog.size());
-    ofs.write(reinterpret_cast<const char *>(&table_count),
-              sizeof(table_count));
+    appendRaw(&table_count, sizeof(table_count));
 
     for (const auto &pair : catalog) {
       Table &t = *pair.second;
       uint32_t name_len = static_cast<uint32_t>(t.name.size());
-      ofs.write(reinterpret_cast<const char *>(&name_len), sizeof(name_len));
-      ofs.write(t.name.data(), name_len);
+      appendRaw(&name_len, sizeof(name_len));
+      appendRaw(t.name.data(), name_len);
 
       // Columns
       uint32_t col_count = static_cast<uint32_t>(t.columns.size());
-      ofs.write(reinterpret_cast<const char *>(&col_count), sizeof(col_count));
+      appendRaw(&col_count, sizeof(col_count));
       for (const auto &col : t.columns) {
         uint32_t cname_len = static_cast<uint32_t>(col.name.size());
-        ofs.write(reinterpret_cast<const char *>(&cname_len),
-                  sizeof(cname_len));
-        ofs.write(col.name.data(), cname_len);
+        appendRaw(&cname_len, sizeof(cname_len));
+        appendRaw(col.name.data(), cname_len);
         uint8_t type_val = static_cast<uint8_t>(col.type);
-        ofs.write(reinterpret_cast<const char *>(&type_val), sizeof(type_val));
-        ofs.write(reinterpret_cast<const char *>(&col.is_multi),
-                  sizeof(col.is_multi));
-        ofs.write(reinterpret_cast<const char *>(&col.is_primary_key),
-                  sizeof(col.is_primary_key));
+        appendRaw(&type_val, sizeof(type_val));
+        appendRaw(&col.is_multi, sizeof(col.is_multi));
+        appendRaw(&col.is_primary_key, sizeof(col.is_primary_key));
       }
 
-      // Pool values with swizzled ValueID
+      // Pool values with swizzled ValueID + bulk sorted row_ids
       for (size_t c = 0; c < t.columns.size(); ++c) {
         ColumnPool &pool = *t.pools[c];
         uint32_t pool_size = static_cast<uint32_t>(pool.totalUniqueCount());
-        ofs.write(reinterpret_cast<const char *>(&pool_size),
-                  sizeof(pool_size));
+        appendRaw(&pool_size, sizeof(pool_size));
         pool.forEachValue([&](PooledValue *pv) {
-          ofs.write(reinterpret_cast<const char *>(&pv->value_id),
-                    sizeof(pv->value_id));
+          appendRaw(&pv->value_id, sizeof(pv->value_id));
           std::string val_str = valueToString(pv->data);
           uint32_t val_len = static_cast<uint32_t>(val_str.size());
-          ofs.write(reinterpret_cast<const char *>(&val_len), sizeof(val_len));
-          ofs.write(val_str.data(), val_len);
+          appendRaw(&val_len, sizeof(val_len));
+          appendRaw(val_str.data(), val_len);
           uint32_t rids_cnt = static_cast<uint32_t>(pv->row_ids.size());
-          ofs.write(reinterpret_cast<const char *>(&rids_cnt),
-                    sizeof(rids_cnt));
+          appendRaw(&rids_cnt, sizeof(rids_cnt));
           if (rids_cnt > 0) {
-            ofs.write(reinterpret_cast<const char *>(pv->row_ids.data()),
-                      rids_cnt * sizeof(uint32_t));
+            appendRaw(pv->row_ids.data(), rids_cnt * sizeof(uint32_t));
           }
         });
       }
 
       // Rows with swizzled pointers (Cell -> ValueID[])
       uint32_t row_count = static_cast<uint32_t>(t.rows.size());
-      ofs.write(reinterpret_cast<const char *>(&row_count), sizeof(row_count));
+      appendRaw(&row_count, sizeof(row_count));
       for (const auto &r : t.rows) {
         bool exists = (r && !r->is_deleted);
-        ofs.write(reinterpret_cast<const char *>(&exists), sizeof(exists));
+        appendRaw(&exists, sizeof(exists));
         if (exists) {
-          ofs.write(reinterpret_cast<const char *>(&r->row_id),
-                    sizeof(r->row_id));
+          appendRaw(&r->row_id, sizeof(r->row_id));
           uint32_t r_cols = static_cast<uint32_t>(r->cells.size());
-          ofs.write(reinterpret_cast<const char *>(&r_cols), sizeof(r_cols));
+          appendRaw(&r_cols, sizeof(r_cols));
           for (const auto &cell : r->cells) {
-            ofs.write(reinterpret_cast<const char *>(&cell.state),
-                      sizeof(cell.state));
+            appendRaw(&cell.state, sizeof(cell.state));
             uint16_t count = cell.count;
-            ofs.write(reinterpret_cast<const char *>(&count), sizeof(count));
+            appendRaw(&count, sizeof(count));
             for (uint16_t i = 0; i < count; ++i) {
               uint32_t v_id = cell.targetAt(i)->value_id;
               uint64_t meta = cell.metaAt(i);
-              ofs.write(reinterpret_cast<const char *>(&v_id), sizeof(v_id));
-              ofs.write(reinterpret_cast<const char *>(&meta), sizeof(meta));
+              appendRaw(&v_id, sizeof(v_id));
+              appendRaw(&meta, sizeof(meta));
             }
           }
         }
       }
     }
 
-    wal.appendFrame(WAL_OP_CHECKPOINT, active_tx.tx_id,
-                    "CHECKPOINT LSN=" + std::to_string(lsn));
+    uint32_t ckpt_crc = CRC32::calculate(
+        reinterpret_cast<const uint8_t *>(buf.data()), buf.size());
+    appendRaw(&ckpt_crc, sizeof(ckpt_crc));
+
+    // 1. Write to db.ckpt.tmp, fsync, close
+    int fd = ::open(tmp_ckpt.c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0644);
+    if (fd < 0)
+      return false;
+    bool ok = WriteAheadLog::writeAll(fd, buf.data(), buf.size());
+    if (ok && ::fsync(fd) != 0)
+      ok = false;
+    ::close(fd);
+    if (!ok) {
+      ::unlink(tmp_ckpt.c_str());
+      return false;
+    }
+
+    // 2. Atomically rename db.ckpt.tmp -> db.ckpt
+    if (::rename(tmp_ckpt.c_str(), checkpoint_file.c_str()) != 0) {
+      ::unlink(tmp_ckpt.c_str());
+      return false;
+    }
+
+    // 3. Fsync parent directory entry
+    int dir_fd = ::open(dir_path.c_str(), O_RDONLY);
+    if (dir_fd >= 0) {
+      ::fsync(dir_fd);
+      ::close(dir_fd);
+    }
+
+    // 4. Only after db.ckpt is durable, rotate/truncate WAL entries <= ckpt_lsn
+    wal.truncateAndKeepCheckpoint(ckpt_lsn);
     return true;
   }
 
-  bool crashAndRecover() {
+  bool crashAndRecover(std::string *err_out = nullptr) {
     std::unique_lock<std::shared_mutex> lock(catalog_mtx);
     MemoryTracker::Scoped scope(&tracker);
+    // Clean up any stale temporary checkpoint file
+    ::unlink((checkpoint_file + ".tmp").c_str());
+
     // Wipe RAM entirely
     catalog.clear();
     tracker.allocated_bytes.store(0);
 
-    // Recover from checkpoint (with 1 MB I/O buffer)
-    std::vector<char> io_buf(1 << 20);
-    std::ifstream ifs(checkpoint_file, std::ios::binary);
-    if (!ifs.is_open()) {
+    // Recover from checkpoint
+    int cfd = ::open(checkpoint_file.c_str(), O_RDONLY);
+    if (cfd < 0) {
+      if (err_out)
+        *err_out = "Recovery failed: no checkpoint found";
       lock.unlock();
       seedDefaultCatalog();
       return false;
     }
-    ifs.rdbuf()->pubsetbuf(io_buf.data(), io_buf.size());
+    struct stat cst {};
+    if (::fstat(cfd, &cst) != 0 ||
+        cst.st_size < static_cast<off_t>(4 + sizeof(uint32_t) +
+                                         sizeof(uint64_t) + sizeof(uint32_t) +
+                                         sizeof(uint32_t))) {
+      ::close(cfd);
+      if (err_out)
+        *err_out = "Recovery failed: checkpoint file is truncated or unreadable";
+      return false;
+    }
+    std::string cbuf(static_cast<size_t>(cst.st_size), '\0');
+    size_t cread = 0;
+    while (cread < cbuf.size()) {
+      ssize_t n = ::read(cfd, &cbuf[cread], cbuf.size() - cread);
+      if (n <= 0)
+        break;
+      cread += static_cast<size_t>(n);
+    }
+    ::close(cfd);
+    if (cread != cbuf.size()) {
+      if (err_out)
+        *err_out = "Recovery failed: short read on checkpoint";
+      return false;
+    }
+
+    size_t cpos = 0;
+    auto readC = [&](void *dst, size_t n) -> bool {
+      if (cpos + n > cbuf.size() - sizeof(uint32_t))
+        return false;
+      std::memcpy(dst, cbuf.data() + cpos, n);
+      cpos += n;
+      return true;
+    };
+
+    char magic[4]{};
+    uint32_t ver = 0;
+    if (!readC(magic, 4) || std::memcmp(magic, CDB_CKPT_MAGIC, 4) != 0) {
+      if (err_out)
+        *err_out = "Recovery failed: invalid checkpoint magic header";
+      return false;
+    }
+    if (!readC(&ver, sizeof(ver)) || ver != CDB_FORMAT_VERSION) {
+      if (err_out)
+        *err_out = "Recovery failed: incompatible checkpoint format version " +
+                   std::to_string(ver);
+      return false;
+    }
+
+    uint32_t expected_crc = 0;
+    std::memcpy(&expected_crc, cbuf.data() + cbuf.size() - sizeof(uint32_t),
+                sizeof(uint32_t));
+    uint32_t actual_ckpt_crc = CRC32::calculate(
+        reinterpret_cast<const uint8_t *>(cbuf.data()),
+        cbuf.size() - sizeof(uint32_t));
+    if (actual_ckpt_crc != expected_crc) {
+      if (err_out)
+        *err_out = "Recovery failed: checkpoint CRC32 checksum mismatch";
+      return false;
+    }
 
     uint64_t ckpt_lsn = 0;
-    ifs.read(reinterpret_cast<char *>(&ckpt_lsn), sizeof(ckpt_lsn));
     uint32_t table_count = 0;
-    ifs.read(reinterpret_cast<char *>(&table_count), sizeof(table_count));
+    if (!readC(&ckpt_lsn, sizeof(ckpt_lsn)) ||
+        !readC(&table_count, sizeof(table_count))) {
+      if (err_out)
+        *err_out = "Recovery failed: truncated checkpoint header";
+      return false;
+    }
 
     for (uint32_t t_i = 0; t_i < table_count; ++t_i) {
       uint32_t name_len = 0;
-      ifs.read(reinterpret_cast<char *>(&name_len), sizeof(name_len));
+      if (!readC(&name_len, sizeof(name_len))) {
+        if (err_out) *err_out = "Recovery failed: truncated checkpoint table";
+        return false;
+      }
       std::string tname(name_len, '\0');
-      ifs.read(&tname[0], name_len);
+      if (name_len > 0 && !readC(&tname[0], name_len)) {
+        if (err_out) *err_out = "Recovery failed: truncated checkpoint table name";
+        return false;
+      }
 
       auto table = std::make_unique<Table>(tname, t_i + 1);
 
       uint32_t col_count = 0;
-      ifs.read(reinterpret_cast<char *>(&col_count), sizeof(col_count));
+      if (!readC(&col_count, sizeof(col_count))) {
+        if (err_out) *err_out = "Recovery failed: truncated checkpoint columns";
+        return false;
+      }
       for (uint32_t c_i = 0; c_i < col_count; ++c_i) {
         uint32_t cname_len = 0;
-        ifs.read(reinterpret_cast<char *>(&cname_len), sizeof(cname_len));
+        if (!readC(&cname_len, sizeof(cname_len))) return false;
         std::string cname(cname_len, '\0');
-        ifs.read(&cname[0], cname_len);
+        if (cname_len > 0 && !readC(&cname[0], cname_len)) return false;
 
         ColumnDef col;
         col.name = cname;
         uint8_t type_val = 0;
-        ifs.read(reinterpret_cast<char *>(&type_val), sizeof(type_val));
+        if (!readC(&type_val, sizeof(type_val)) ||
+            !readC(&col.is_multi, sizeof(col.is_multi)) ||
+            !readC(&col.is_primary_key, sizeof(col.is_primary_key))) {
+          return false;
+        }
         col.type = static_cast<ColumnType>(type_val);
-        ifs.read(reinterpret_cast<char *>(&col.is_multi), sizeof(col.is_multi));
-        ifs.read(reinterpret_cast<char *>(&col.is_primary_key),
-                 sizeof(col.is_primary_key));
         table->addColumn(col);
       }
 
@@ -3480,19 +3691,19 @@ public:
           table->columns.size());
       for (size_t c = 0; c < table->columns.size(); ++c) {
         uint32_t pool_size = 0;
-        ifs.read(reinterpret_cast<char *>(&pool_size), sizeof(pool_size));
+        if (!readC(&pool_size, sizeof(pool_size))) return false;
         table->pools[c]->reserveShards(pool_size);
         col_id_to_pv[c].reserve(pool_size);
         for (uint32_t p_i = 0; p_i < pool_size; ++p_i) {
           uint32_t v_id = 0;
-          ifs.read(reinterpret_cast<char *>(&v_id), sizeof(v_id));
           uint32_t val_len = 0;
-          ifs.read(reinterpret_cast<char *>(&val_len), sizeof(val_len));
+          if (!readC(&v_id, sizeof(v_id)) || !readC(&val_len, sizeof(val_len)))
+            return false;
           std::string v_str(val_len, '\0');
-          ifs.read(&v_str[0], val_len);
+          if (val_len > 0 && !readC(&v_str[0], val_len)) return false;
 
           uint32_t rids_cnt = 0;
-          ifs.read(reinterpret_cast<char *>(&rids_cnt), sizeof(rids_cnt));
+          if (!readC(&rids_cnt, sizeof(rids_cnt))) return false;
 
           Value val = v_str;
           if (table->columns[c].type == ColumnType::INT) {
@@ -3506,8 +3717,8 @@ public:
           PooledValue *fresh_pv = table->pools[c]->allocRecovered(v_id, val);
           if (rids_cnt > 0) {
             fresh_pv->row_ids.resize(rids_cnt);
-            ifs.read(reinterpret_cast<char *>(fresh_pv->row_ids.data()),
-                     rids_cnt * sizeof(uint32_t));
+            if (!readC(fresh_pv->row_ids.data(), rids_cnt * sizeof(uint32_t)))
+              return false;
             MemoryTracker::recordAlloc(fresh_pv->row_ids.capacity() *
                                        sizeof(uint32_t));
           }
@@ -3517,31 +3728,33 @@ public:
 
       // Restore Rows & Swizzle ValueID back to fresh heap pointers!
       uint32_t row_count = 0;
-      ifs.read(reinterpret_cast<char *>(&row_count), sizeof(row_count));
+      if (!readC(&row_count, sizeof(row_count))) return false;
       table->rows.resize(row_count);
 
       for (uint32_t r_i = 0; r_i < row_count; ++r_i) {
         bool exists = false;
-        ifs.read(reinterpret_cast<char *>(&exists), sizeof(exists));
+        if (!readC(&exists, sizeof(exists))) return false;
         if (exists) {
           auto row = std::make_shared<Row>();
-          ifs.read(reinterpret_cast<char *>(&row->row_id), sizeof(row->row_id));
           uint32_t r_cols = 0;
-          ifs.read(reinterpret_cast<char *>(&r_cols), sizeof(r_cols));
+          if (!readC(&row->row_id, sizeof(row->row_id)) ||
+              !readC(&r_cols, sizeof(r_cols)))
+            return false;
           row->col_count = static_cast<uint16_t>(r_cols);
           row->cells.resize(r_cols);
 
           for (uint32_t c = 0; c < r_cols; ++c) {
             Cell &cell = row->cells[c];
-            ifs.read(reinterpret_cast<char *>(&cell.state), sizeof(cell.state));
             uint16_t count = 0;
-            ifs.read(reinterpret_cast<char *>(&count), sizeof(count));
+            if (!readC(&cell.state, sizeof(cell.state)) ||
+                !readC(&count, sizeof(count)))
+              return false;
             cell.allocate(count > 0 ? count : 1);
             for (uint16_t i = 0; i < count; ++i) {
               uint32_t v_id = 0;
               uint64_t meta = 0;
-              ifs.read(reinterpret_cast<char *>(&v_id), sizeof(v_id));
-              ifs.read(reinterpret_cast<char *>(&meta), sizeof(meta));
+              if (!readC(&v_id, sizeof(v_id)) || !readC(&meta, sizeof(meta)))
+                return false;
               PooledValue *target_pv =
                   (c < col_id_to_pv.size()) ? col_id_to_pv[c][v_id] : nullptr;
               if (target_pv) {
@@ -3559,28 +3772,107 @@ public:
       catalog[tname] = std::move(table);
     }
 
-    // Read & validate post-checkpoint WAL frames up to first truncated or CRC32-corrupted trailing frame
+    // Read & validate WAL frames: distinguish EOF tail truncation vs mid-log corruption
     std::vector<WalRecord> replay_frames;
+    uint64_t prev_lsn = 0;
     uint64_t max_valid_lsn = ckpt_lsn;
+    bool need_tail_truncate = false;
+    off_t valid_end_offset = 0;
+
     {
-      std::ifstream wal_ifs(wal.getWalPath(), std::ios::binary);
-      if (wal_ifs.is_open()) {
-        WalFrameHeader hdr{};
-        while (wal_ifs.read(reinterpret_cast<char *>(&hdr), sizeof(hdr))) {
-          if (hdr.payload_len > (64U * 1024U * 1024U)) {
-            break; // Implausible length: corrupted header
+      int wfd = ::open(wal.getWalPath().c_str(), O_RDONLY);
+      if (wfd >= 0) {
+        struct stat wst {};
+        off_t file_size = (::fstat(wfd, &wst) == 0) ? wst.st_size : 0;
+        off_t pos = 0;
+
+        auto readExact = [&](void *dst, size_t n, size_t &got) -> bool {
+          got = 0;
+          uint8_t *out = static_cast<uint8_t *>(dst);
+          while (got < n) {
+            ssize_t r = ::read(wfd, out + got, n - got);
+            if (r < 0) {
+              if (errno == EINTR)
+                continue;
+              return false;
+            }
+            if (r == 0)
+              return true;
+            got += static_cast<size_t>(r);
           }
+          return true;
+        };
+
+        while (pos < file_size) {
+          WalFrameHeader hdr{};
+          size_t hdr_got = 0;
+          if (!readExact(&hdr, sizeof(hdr), hdr_got)) {
+            ::close(wfd);
+            if (err_out) *err_out = "WAL read error";
+            return false;
+          }
+          if (hdr_got == 0)
+            break;
+          if (hdr_got < sizeof(hdr)) {
+            // Partial frame header at EOF
+            need_tail_truncate = true;
+            break;
+          }
+          pos += static_cast<off_t>(hdr_got);
+
+          bool hdr_valid = (hdr.magic == CDB_WAL_MAGIC &&
+                            hdr.version == CDB_FORMAT_VERSION &&
+                            hdr.payload_len <= (64U * 1024U * 1024U) &&
+                            hdr.lsn > prev_lsn);
+          if (!hdr_valid) {
+            if (pos >= file_size) {
+              // Corrupt header at very end of file (no trailing bytes)
+              need_tail_truncate = true;
+              break;
+            }
+            ::close(wfd);
+            if (err_out) {
+              *err_out = "WAL mid-log corruption: invalid magic/version/LSN at offset " +
+                         std::to_string(valid_end_offset);
+            }
+            return false;
+          }
+
           std::string payload(hdr.payload_len, '\0');
-          if (hdr.payload_len > 0 &&
-              !wal_ifs.read(&payload[0], hdr.payload_len)) {
-            break; // Truncated trailing frame
+          size_t pay_got = 0;
+          if (hdr.payload_len > 0) {
+            if (!readExact(&payload[0], hdr.payload_len, pay_got)) {
+              ::close(wfd);
+              if (err_out) *err_out = "WAL payload read error";
+              return false;
+            }
+            if (pay_got < hdr.payload_len) {
+              // Truncated payload at EOF
+              need_tail_truncate = true;
+              break;
+            }
+            pos += static_cast<off_t>(pay_got);
           }
+
           uint32_t actual_crc = CRC32::calculate(
               reinterpret_cast<const uint8_t *>(payload.data()),
               payload.size());
           if (actual_crc != hdr.crc32) {
-            break; // Corrupted trailing frame: stop safely
+            if (pos >= file_size) {
+              // Bad CRC at very end of file -> EOF tail truncation
+              need_tail_truncate = true;
+              break;
+            }
+            ::close(wfd);
+            if (err_out) {
+              *err_out = "WAL mid-log corruption: CRC32 mismatch at offset " +
+                         std::to_string(valid_end_offset);
+            }
+            return false;
           }
+
+          prev_lsn = hdr.lsn;
+          valid_end_offset = pos;
           if (hdr.lsn > max_valid_lsn) {
             max_valid_lsn = hdr.lsn;
           }
@@ -3594,7 +3886,13 @@ public:
             replay_frames.push_back(std::move(rec));
           }
         }
+        ::close(wfd);
       }
+    }
+
+    if (need_tail_truncate) {
+      wal.truncateFileTo(valid_end_offset);
+      wal.recordTailTruncation();
     }
 
     active_tx.active = false;
@@ -3605,6 +3903,7 @@ public:
     // Replay committed post-checkpoint WAL frames (discarding uncommitted trailing tx)
     if (!replay_frames.empty()) {
       replaying_wal = true;
+      wal.setSuppressAppend(true);
       bool in_tx = false;
       std::vector<std::string> pending_tx_sql;
       for (const auto &rec : replay_frames) {
@@ -3628,6 +3927,7 @@ public:
           }
         }
       }
+      wal.setSuppressAppend(false);
       replaying_wal = false;
     }
 
@@ -4317,9 +4617,17 @@ static char *dupString(const std::string &s) {
 extern "C" {
 
 cdb_t *cdb_open(const char *data_dir) {
+  cdb_handle::tl_has_error = false;
+  cdb_handle::tl_last_error.clear();
   try {
     return new cdb_handle(data_dir);
+  } catch (const std::exception &ex) {
+    cdb_handle::tl_has_error = true;
+    cdb_handle::tl_last_error = ex.what();
+    return nullptr;
   } catch (...) {
+    cdb_handle::tl_has_error = true;
+    cdb_handle::tl_last_error = "unknown error opening database";
     return nullptr;
   }
 }
@@ -4579,7 +4887,8 @@ size_t cdb_pool_unique_count(const cdb_t *db, const char *table,
 }
 
 const char *cdb_last_error(const cdb_t *db) {
-  if (!db || !cdb_handle::tl_has_error)
+  (void)db;
+  if (!cdb_handle::tl_has_error)
     return nullptr;
   return cdb_handle::tl_last_error.c_str();
 }
