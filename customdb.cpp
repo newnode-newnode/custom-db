@@ -41,10 +41,16 @@ static constexpr char CDB_CKPT_MAGIC[4] = {'C', 'D', 'B', 'C'};
 
 // 1. Memory Tracker & OOM Protection (Per-Instance, Zero Mutable Globals)
 
+class MemoryQuotaException : public std::runtime_error {
+public:
+  explicit MemoryQuotaException(const std::string &msg)
+      : std::runtime_error(msg) {}
+};
+
 class MemoryTracker {
 public:
   std::atomic<size_t> allocated_bytes{0};
-  size_t max_quota_bytes{512ULL * 1024ULL * 1024ULL}; // Default 512 MB
+  std::atomic<size_t> max_quota_bytes{0}; // 0 = unlimited (default)
 
   static inline thread_local MemoryTracker *tl_current{nullptr};
 
@@ -54,12 +60,23 @@ public:
     ~Scoped() { tl_current = prev; }
   };
 
+  void setMaxQuota(size_t bytes) {
+    max_quota_bytes.store(bytes, std::memory_order_relaxed);
+  }
+
+  size_t getMaxQuota() const {
+    return max_quota_bytes.load(std::memory_order_relaxed);
+  }
+
   static bool checkQuota(size_t bytes_to_add) {
     if (!tl_current)
       return true;
+    size_t limit = tl_current->max_quota_bytes.load(std::memory_order_relaxed);
+    if (limit == 0)
+      return true;
     if (tl_current->allocated_bytes.load(std::memory_order_relaxed) +
             bytes_to_add >
-        tl_current->max_quota_bytes) {
+        limit) {
       return false;
     }
     return true;
@@ -201,9 +218,22 @@ struct PooledValue {
   std::vector<uint32_t> row_ids; // Inverted index: rows containing this value
 
   PooledValue(uint32_t id, const Value &val)
-      : value_id(id), data(val), ref_count(1) {}
+      : value_id(id), data(val), ref_count(1) {
+    if (std::holds_alternative<std::string>(data)) {
+      const auto &s = std::get<std::string>(data);
+      if (s.capacity() > sizeof(std::string)) {
+        MemoryTracker::recordAlloc(s.capacity());
+      }
+    }
+  }
 
   ~PooledValue() {
+    if (std::holds_alternative<std::string>(data)) {
+      const auto &s = std::get<std::string>(data);
+      if (s.capacity() > sizeof(std::string)) {
+        MemoryTracker::recordFree(s.capacity());
+      }
+    }
     MemoryTracker::recordFree(row_ids.capacity() * sizeof(uint32_t));
   }
 
@@ -217,6 +247,14 @@ struct PooledValue {
     auto it = std::lower_bound(row_ids.begin(), row_ids.end(), r_id);
     if (it == row_ids.end() || *it != r_id) {
       size_t old_cap = row_ids.capacity();
+      if (row_ids.size() == old_cap) {
+        size_t next_cap = old_cap == 0 ? 1 : old_cap * 2;
+        if (!MemoryTracker::checkQuota((next_cap - old_cap) *
+                                       sizeof(uint32_t))) {
+          throw MemoryQuotaException(
+              "CDB_ERR_NOMEM: memory limit exceeded in posting list");
+        }
+      }
       row_ids.insert(it, r_id);
       if (row_ids.capacity() > old_cap) {
         MemoryTracker::recordAlloc((row_ids.capacity() - old_cap) *
@@ -243,7 +281,7 @@ enum CellState : uint8_t {
 
 struct EdgeSlot {
   PooledValue *target{nullptr}; // Deduplicated shared value in column pool
-  uint64_t meta{0};             // Inline edge metadata (timestamp, score, flags)
+  uint64_t meta{0}; // Inline edge metadata (timestamp, score, flags)
 };
 
 static_assert(sizeof(EdgeSlot) == 16, "EdgeSlot must be exactly 16 bytes");
@@ -325,7 +363,8 @@ struct alignas(64) Cell {
     }
     size_t bytes = initial_cap * sizeof(EdgeSlot);
     if (!MemoryTracker::checkQuota(bytes)) {
-      throw std::runtime_error("Error: memory quota exceeded");
+      throw MemoryQuotaException(
+          "CDB_ERR_NOMEM: memory limit exceeded in cell allocate");
     }
     EdgeSlot *new_buf = static_cast<EdgeSlot *>(::operator new(bytes));
     if (heap_items) {
@@ -339,8 +378,9 @@ struct alignas(64) Cell {
   }
 
   void grow() {
-    uint16_t new_cap =
-        (capacity < SBO_CAPACITY) ? SBO_CAPACITY : static_cast<uint16_t>(capacity * 2);
+    uint16_t new_cap = (capacity < SBO_CAPACITY)
+                           ? SBO_CAPACITY
+                           : static_cast<uint16_t>(capacity * 2);
     if (new_cap <= SBO_CAPACITY && !heap_items) {
       capacity = SBO_CAPACITY;
       return;
@@ -348,7 +388,8 @@ struct alignas(64) Cell {
     size_t new_bytes = new_cap * sizeof(EdgeSlot);
     size_t old_bytes = heap_items ? (capacity * sizeof(EdgeSlot)) : 0;
     if (!MemoryTracker::checkQuota(new_bytes - old_bytes)) {
-      throw std::runtime_error("Error: memory quota exceeded");
+      throw MemoryQuotaException(
+          "CDB_ERR_NOMEM: memory limit exceeded in cell grow");
     }
     EdgeSlot *new_items = static_cast<EdgeSlot *>(::operator new(new_bytes));
     const EdgeSlot *cur = slots();
@@ -362,6 +403,12 @@ struct alignas(64) Cell {
     heap_items = new_items;
     capacity = new_cap;
     MemoryTracker::recordAlloc(new_bytes);
+  }
+
+  void ensureCanPush() {
+    if (count >= capacity) {
+      grow();
+    }
   }
 
   void pushSlot(PooledValue *pv, uint64_t meta = 0) {
@@ -410,17 +457,27 @@ static_assert(alignof(Cell) == 64, "Cell must be 64-byte cache-line aligned");
 
 class CRC32 {
 public:
-  static uint32_t calculate(const uint8_t *data, size_t length) {
-    uint32_t crc = 0xFFFFFFFF;
-    for (size_t i = 0; i < length; ++i) {
-      uint8_t byte = data[i];
-      crc ^= byte;
-      for (int j = 0; j < 8; ++j) {
-        uint32_t mask = -(crc & 1);
-        crc = (crc >> 1) ^ (0xEDB88320 & mask);
+  static uint32_t update(uint32_t state, const uint8_t *data, size_t length) {
+    static const auto table = []() {
+      std::array<uint32_t, 256> t{};
+      for (uint32_t i = 0; i < 256; ++i) {
+        uint32_t c = i;
+        for (int j = 0; j < 8; ++j) {
+          c = (c & 1) ? ((c >> 1) ^ 0xEDB88320U) : (c >> 1);
+        }
+        t[i] = c;
       }
+      return t;
+    }();
+    uint32_t crc = state;
+    for (size_t i = 0; i < length; ++i) {
+      crc = table[(crc ^ data[i]) & 0xFFU] ^ (crc >> 8);
     }
-    return ~crc;
+    return crc;
+  }
+
+  static uint32_t calculate(const uint8_t *data, size_t length) {
+    return ~update(0xFFFFFFFFU, data, length);
   }
 };
 
@@ -436,8 +493,110 @@ enum WalOpType : uint8_t {
   WAL_OP_UPDATE = 9,
   WAL_OP_DELETE = 10,
   WAL_OP_CHECKPOINT = 11,
-  WAL_OP_SQL = 12
+  WAL_OP_SQL = 12,
+  WAL_OP_INSERT_TAGS = 13,
+  WAL_OP_APPEND_TAG = 14,
+  WAL_OP_REMOVE_TAG = 15,
+  WAL_OP_DELETE_ROW = 16,
+  WAL_OP_INSERT_ROW = 17,
+  WAL_OP_SET_VALUE = 18
 };
+
+namespace WalCodec {
+inline void putU8(std::string &out, uint8_t v) {
+  out.push_back(static_cast<char>(v));
+}
+inline void putU16(std::string &out, uint16_t v) {
+  out.append(reinterpret_cast<const char *>(&v), sizeof(v));
+}
+inline void putU32(std::string &out, uint32_t v) {
+  out.append(reinterpret_cast<const char *>(&v), sizeof(v));
+}
+inline void putU64(std::string &out, uint64_t v) {
+  out.append(reinterpret_cast<const char *>(&v), sizeof(v));
+}
+inline void putStr(std::string &out, const std::string &s) {
+  putU32(out, static_cast<uint32_t>(s.size()));
+  out.append(s.data(), s.size());
+}
+inline void putVal(std::string &out, const Value &v) {
+  uint8_t idx = static_cast<uint8_t>(v.index());
+  putU8(out, idx);
+  if (idx == 0) {
+    int64_t x = std::get<int64_t>(v);
+    out.append(reinterpret_cast<const char *>(&x), sizeof(x));
+  } else if (idx == 1) {
+    double d = std::get<double>(v);
+    out.append(reinterpret_cast<const char *>(&d), sizeof(d));
+  } else {
+    putStr(out, std::get<std::string>(v));
+  }
+}
+
+inline bool getU8(const std::string &in, size_t &pos, uint8_t &v) {
+  if (pos + 1 > in.size())
+    return false;
+  v = static_cast<uint8_t>(in[pos++]);
+  return true;
+}
+inline bool getU16(const std::string &in, size_t &pos, uint16_t &v) {
+  if (pos + sizeof(v) > in.size())
+    return false;
+  std::memcpy(&v, in.data() + pos, sizeof(v));
+  pos += sizeof(v);
+  return true;
+}
+inline bool getU32(const std::string &in, size_t &pos, uint32_t &v) {
+  if (pos + sizeof(v) > in.size())
+    return false;
+  std::memcpy(&v, in.data() + pos, sizeof(v));
+  pos += sizeof(v);
+  return true;
+}
+inline bool getU64(const std::string &in, size_t &pos, uint64_t &v) {
+  if (pos + sizeof(v) > in.size())
+    return false;
+  std::memcpy(&v, in.data() + pos, sizeof(v));
+  pos += sizeof(v);
+  return true;
+}
+inline bool getStr(const std::string &in, size_t &pos, std::string &s) {
+  uint32_t len = 0;
+  if (!getU32(in, pos, len) || pos + len > in.size())
+    return false;
+  s.assign(in.data() + pos, len);
+  pos += len;
+  return true;
+}
+inline bool getVal(const std::string &in, size_t &pos, Value &v) {
+  uint8_t idx = 0;
+  if (!getU8(in, pos, idx))
+    return false;
+  if (idx == 0) {
+    int64_t x = 0;
+    if (pos + sizeof(x) > in.size())
+      return false;
+    std::memcpy(&x, in.data() + pos, sizeof(x));
+    pos += sizeof(x);
+    v = x;
+    return true;
+  }
+  if (idx == 1) {
+    double d = 0.0;
+    if (pos + sizeof(d) > in.size())
+      return false;
+    std::memcpy(&d, in.data() + pos, sizeof(d));
+    pos += sizeof(d);
+    v = d;
+    return true;
+  }
+  std::string s;
+  if (!getStr(in, pos, s))
+    return false;
+  v = std::move(s);
+  return true;
+}
+} // namespace WalCodec
 
 struct WalFrameHeader {
   uint32_t magic{CDB_WAL_MAGIC};
@@ -465,7 +624,6 @@ private:
   std::atomic<uint64_t> current_lsn{1};
   std::atomic<size_t> total_frames{0};
   std::atomic<size_t> tail_truncations{0};
-  std::atomic<bool> suppress_append{false};
   std::vector<WalRecord> memory_wal_frames; // Cache for inspection API
 
 public:
@@ -520,9 +678,6 @@ public:
 
   uint64_t appendFrame(WalOpType op, uint64_t tx_id, const std::string &payload,
                        bool sync = false) {
-    if (suppress_append.load(std::memory_order_relaxed)) {
-      return current_lsn.load(std::memory_order_relaxed);
-    }
     std::lock_guard<std::mutex> lock(wal_mtx);
     uint64_t lsn = current_lsn.fetch_add(1);
 
@@ -566,10 +721,8 @@ public:
   }
 
   uint64_t getLsn() const { return current_lsn.load(); }
+  uint64_t reserveCheckpointLsn() { return current_lsn.fetch_add(1); }
   void setLsn(uint64_t next_lsn) { current_lsn.store(next_lsn); }
-  void setSuppressAppend(bool s) {
-    suppress_append.store(s, std::memory_order_relaxed);
-  }
   size_t getFrameCount() const { return total_frames.load(); }
   size_t getTailTruncations() const { return tail_truncations.load(); }
   void recordTailTruncation() { tail_truncations.fetch_add(1); }
@@ -614,7 +767,63 @@ public:
         ok = writeAll(tfd, payload.data(), payload.size());
       }
       if (ok) {
-        fsync(tfd);
+        // Preserve any concurrent WAL frames written with lsn > ckpt_lsn
+        int rfd = ::open(wal_path.c_str(), O_RDONLY);
+        if (rfd >= 0) {
+          struct stat st{};
+          if (::fstat(rfd, &st) == 0 && st.st_size > 0) {
+            auto readAll = [&](void *dst, size_t n, size_t &got) -> bool {
+              got = 0;
+              uint8_t *out = static_cast<uint8_t *>(dst);
+              while (got < n) {
+                ssize_t r = ::read(rfd, out + got, n - got);
+                if (r < 0) {
+                  if (errno == EINTR)
+                    continue;
+                  return false;
+                }
+                if (r == 0)
+                  return true;
+                got += static_cast<size_t>(r);
+              }
+              return true;
+            };
+            while (true) {
+              WalFrameHeader fh{};
+              size_t hg = 0;
+              if (!readAll(&fh, sizeof(fh), hg) || hg < sizeof(fh))
+                break;
+              if (fh.magic != CDB_WAL_MAGIC ||
+                  fh.version != CDB_FORMAT_VERSION ||
+                  fh.payload_len > (64U * 1024U * 1024U))
+                break;
+              std::string pay(fh.payload_len, '\0');
+              size_t pg = 0;
+              if (fh.payload_len > 0 &&
+                  (!readAll(&pay[0], fh.payload_len, pg) ||
+                   pg < fh.payload_len))
+                break;
+              uint32_t acrc = CRC32::calculate(
+                  reinterpret_cast<const uint8_t *>(pay.data()), pay.size());
+              if (acrc != fh.crc32)
+                break;
+              if (fh.lsn > ckpt_lsn) {
+                if (!writeAll(tfd, &fh, sizeof(fh))) {
+                  ok = false;
+                  break;
+                }
+                if (fh.payload_len > 0 &&
+                    !writeAll(tfd, pay.data(), pay.size())) {
+                  ok = false;
+                  break;
+                }
+              }
+            }
+          }
+          ::close(rfd);
+        }
+        if (ok)
+          fsync(tfd);
       }
       close(tfd);
       if (ok) {
@@ -624,7 +833,10 @@ public:
       }
     }
     wal_fd = ::open(wal_path.c_str(), O_CREAT | O_RDWR | O_APPEND, 0644);
-    current_lsn.store(ckpt_lsn + 1);
+    uint64_t cur = current_lsn.load();
+    while (cur < ckpt_lsn + 1 &&
+           !current_lsn.compare_exchange_weak(cur, ckpt_lsn + 1)) {
+    }
     total_frames.store(1);
     memory_wal_frames.clear();
   }
@@ -686,7 +898,8 @@ public:
     } else {
       if (current_slot_idx >= SLOTS_PER_CHUNK) {
         if (!MemoryTracker::checkQuota(CHUNK_SIZE)) {
-          throw std::runtime_error("Error: memory quota exceeded");
+          throw MemoryQuotaException(
+              "CDB_ERR_NOMEM: memory limit exceeded in slab arena");
         }
         void *chunk = ::operator new(CHUNK_SIZE);
         MemoryTracker::recordAlloc(CHUNK_SIZE);
@@ -738,9 +951,7 @@ public:
   std::array<Shard, NUM_SHARDS> shards;
   std::atomic<uint32_t> next_value_id{1};
 
-  static size_t shardIndex(const Value &val) {
-    return ValueHash{}(val) & 63U;
-  }
+  static size_t shardIndex(const Value &val) { return ValueHash{}(val) & 63U; }
 
   ~ColumnPool() { clear(); }
 
@@ -813,9 +1024,8 @@ public:
     shard.hash_index[val] = pv;
     shard.ordered_index[val] = pv;
     uint32_t cur = next_value_id.load(std::memory_order_relaxed);
-    while (v_id >= cur &&
-           !next_value_id.compare_exchange_weak(cur, v_id + 1,
-                                                std::memory_order_relaxed)) {
+    while (v_id >= cur && !next_value_id.compare_exchange_weak(
+                              cur, v_id + 1, std::memory_order_relaxed)) {
     }
     return pv;
   }
@@ -825,6 +1035,15 @@ public:
     std::shared_lock<std::shared_mutex> lk(shard.mtx);
     auto it = shard.hash_index.find(val);
     return it != shard.hash_index.end() && !it->second->row_ids.empty();
+  }
+
+  bool containsPtr(const PooledValue *ptr) const {
+    if (!ptr)
+      return false;
+    const Shard &shard = shards[shardIndex(ptr->data)];
+    std::shared_lock<std::shared_mutex> lk(shard.mtx);
+    auto it = shard.hash_index.find(ptr->data);
+    return it != shard.hash_index.end() && it->second == ptr;
   }
 
   std::vector<uint32_t> findRowIdsCopy(const Value &val) const {
@@ -837,7 +1056,8 @@ public:
     return {};
   }
 
-  // Concurrent multi-tag galloping intersection with ascending shard shared_locks
+  // Concurrent multi-tag galloping intersection with ascending shard
+  // shared_locks
   std::vector<uint32_t> intersectValues(const Value *vals, size_t n) const {
     if (n == 0 || !vals)
       return {};
@@ -867,7 +1087,8 @@ public:
         }
       } guard;
       for (size_t i = 0; i < unique_shards; ++i) {
-        std::shared_mutex *m = const_cast<std::shared_mutex *>(&shards[shard_ids[i]].mtx);
+        std::shared_mutex *m =
+            const_cast<std::shared_mutex *>(&shards[shard_ids[i]].mtx);
         m->lock_shared();
         guard.mtxs[guard.count++] = m;
       }
@@ -882,7 +1103,8 @@ public:
         stack_lists[i] = &it->second->row_ids;
       }
       std::vector<const std::vector<uint32_t> *> lists(
-          stack_lists.begin(), stack_lists.begin() + static_cast<std::ptrdiff_t>(n));
+          stack_lists.begin(),
+          stack_lists.begin() + static_cast<std::ptrdiff_t>(n));
       return gallopIntersectLists(lists);
     }
 
@@ -980,8 +1202,7 @@ gallopIntersectLists(std::vector<const std::vector<uint32_t> *> &lists) {
   if (lists.empty())
     return {};
   std::sort(lists.begin(), lists.end(),
-            [](const std::vector<uint32_t> *a,
-               const std::vector<uint32_t> *b) {
+            [](const std::vector<uint32_t> *a, const std::vector<uint32_t> *b) {
               return a->size() < b->size();
             });
   if (lists[0]->empty())
@@ -1027,9 +1248,9 @@ gallopIntersectLists(std::vector<const std::vector<uint32_t> *> &lists) {
         step <<= 1;
       }
       size_t hi = std::min(n, cur + step + 1);
-      auto it = std::lower_bound(L.begin() + static_cast<std::ptrdiff_t>(cur),
-                                 L.begin() + static_cast<std::ptrdiff_t>(hi),
-                                 target);
+      auto it =
+          std::lower_bound(L.begin() + static_cast<std::ptrdiff_t>(cur),
+                           L.begin() + static_cast<std::ptrdiff_t>(hi), target);
       cur = static_cast<size_t>(it - L.begin());
       if (cur < n && L[cur] == target) {
         ++cur;
@@ -1059,8 +1280,27 @@ struct Row {
   uint16_t col_count{0}; // Per-row column count for schema evolution
   std::vector<Cell> cells;
   bool is_deleted{false};
+  MemoryTracker *owner_tracker{nullptr};
+  size_t tracked_bytes{0};
 
   Row() = default;
+
+  ~Row() {
+    if (owner_tracker && tracked_bytes > 0) {
+      owner_tracker->allocated_bytes.fetch_sub(tracked_bytes,
+                                               std::memory_order_relaxed);
+    }
+  }
+
+  void trackCellsAllocation(size_t ncols) {
+    cells.resize(ncols);
+    if (MemoryTracker::tl_current && tracked_bytes == 0) {
+      owner_tracker = MemoryTracker::tl_current;
+      tracked_bytes = sizeof(Row) + ncols * sizeof(Cell);
+      owner_tracker->allocated_bytes.fetch_add(tracked_bytes,
+                                               std::memory_order_relaxed);
+    }
+  }
 
   std::string addrHex() const {
     std::ostringstream oss;
@@ -1085,8 +1325,7 @@ public:
   std::unordered_map<std::string, size_t> col_map;
   std::vector<std::unique_ptr<ColumnPool>> pools;
   std::vector<std::shared_ptr<Row>> rows;
-  std::vector<uint32_t>
-      free_row_slots; // Deleted slot recycling stack
+  std::vector<uint32_t> free_row_slots; // Deleted slot recycling stack
   static constexpr size_t NUM_ROW_STRIPES = 64;
   mutable std::shared_mutex rows_vec_mtx;
   mutable std::array<std::shared_mutex, NUM_ROW_STRIPES> row_stripes;
@@ -1133,7 +1372,7 @@ public:
     r->created_tx_id = tx_id;
     r->expired_tx_id = UINT64_MAX;
     r->col_count = static_cast<uint16_t>(columns.size());
-    r->cells.resize(columns.size());
+    r->trackCellsAllocation(columns.size());
     r->is_deleted = false;
 
     // Initialize cell default capacities
@@ -1397,6 +1636,7 @@ private:
   MemoryTracker tracker;
   std::unordered_map<std::string, std::unique_ptr<Table>> catalog;
   mutable std::shared_mutex catalog_mtx;
+  mutable std::mutex ckpt_mtx;
   std::atomic<uint64_t> current_tx_id{1};
   TxContext active_tx;
   std::string dir_path{"."};
@@ -1437,7 +1677,8 @@ private:
     return fd;
   }
 
-  static std::string makeWalPathLocked(const std::string &dir, int /*lock_fd*/) {
+  static std::string makeWalPathLocked(const std::string &dir,
+                                       int /*lock_fd*/) {
     return makePath(dir, "db.wal");
   }
 
@@ -1510,8 +1751,9 @@ public:
 
     while (pos < tokens.size() && tokens[pos].type != TokenType::END_OF_FILE) {
       size_t stmt_start = pos;
-      std::string stmt_kw =
-          (tokens[pos].type == TokenType::IDENT) ? toUpper(tokens[pos].text) : "";
+      std::string stmt_kw = (tokens[pos].type == TokenType::IDENT)
+                                ? toUpper(tokens[pos].text)
+                                : "";
       QueryResult r = executeStatement(tokens, pos);
       for (auto &l : r.logs)
         combined.logs.push_back(std::move(l));
@@ -1522,8 +1764,7 @@ public:
         return combined;
       }
       if (!replaying_wal &&
-          (stmt_kw == "CREATE" || stmt_kw == "DROP" || stmt_kw == "ALTER" ||
-           stmt_kw == "INSERT" || stmt_kw == "UPDATE" || stmt_kw == "DELETE")) {
+          (stmt_kw == "CREATE" || stmt_kw == "DROP" || stmt_kw == "ALTER")) {
         std::string stmt_sql;
         for (size_t i = stmt_start; i < pos && i < tokens.size(); ++i) {
           if (tokens[i].type == TokenType::END_OF_FILE)
@@ -2284,36 +2525,75 @@ public:
 
     // All constraints passed! Allocate row slot
     std::unique_lock<std::shared_mutex> rvl_ins(table.rows_vec_mtx);
+    if (!MemoryTracker::checkQuota(sizeof(Row) +
+                                   table.columns.size() * sizeof(Cell))) {
+      res.ok = false;
+      res.error = "CDB_ERR_NOMEM: memory limit exceeded allocating row";
+      return res;
+    }
     auto new_row = table.allocateRowSlot(active_tx.tx_id);
     std::unique_lock<std::shared_mutex> rsl_ins(
         table.row_stripes[new_row->row_id & (Table::NUM_ROW_STRIPES - 1)]);
 
-    for (size_t c = 0; c < table.columns.size(); ++c) {
-      const auto &col = table.columns[c];
-      const auto &rc = aligned_row[c];
-      Cell &cell = new_row->cells[c];
+    try {
+      for (size_t c = 0; c < table.columns.size(); ++c) {
+        const auto &col = table.columns[c];
+        const auto &rc = aligned_row[c];
+        Cell &cell = new_row->cells[c];
 
-      if (rc.is_null) {
-        cell.state = CELL_NULL;
-      } else if (rc.is_empty_list) {
-        cell.state = CELL_EMPTY_LIST;
-      } else {
-        cell.state = CELL_POPULATED;
-        for (const auto &v : rc.vals) {
-          bool is_new = false;
-          PooledValue *pv = table.pools[c]->intern(v, new_row->row_id, is_new);
-          cell.pushSlot(pv, 0);
-          res.logs.push_back(
-              std::string(is_new ? "[POOL MISS MALLOC] "
-                                 : "[POOL HIT INTERN] ") +
-              col.name + "=" + valueToString(v) + " at " + pv->addrHex() +
-              " (ref_count=" + std::to_string(pv->ref_count.load()) + ")");
+        if (rc.is_null) {
+          cell.state = CELL_NULL;
+        } else if (rc.is_empty_list) {
+          cell.state = CELL_EMPTY_LIST;
+        } else {
+          cell.state = CELL_POPULATED;
+          for (const auto &v : rc.vals) {
+            cell.ensureCanPush();
+            bool is_new = false;
+            PooledValue *pv =
+                table.pools[c]->intern(v, new_row->row_id, is_new);
+            cell.pushSlot(pv, 0);
+            res.logs.push_back(
+                std::string(is_new ? "[POOL MISS MALLOC] "
+                                   : "[POOL HIT INTERN] ") +
+                col.name + "=" + valueToString(v) + " at " + pv->addrHex() +
+                " (ref_count=" + std::to_string(pv->ref_count.load()) + ")");
+          }
         }
       }
+    } catch (const MemoryQuotaException &ex) {
+      for (size_t c = 0; c < table.columns.size(); ++c) {
+        Cell &cell = new_row->cells[c];
+        for (uint16_t i = 0; i < cell.count; ++i) {
+          if (cell.targetAt(i)) {
+            table.pools[c]->release(cell.targetAt(i), new_row->row_id);
+          }
+        }
+        cell.freeStorage();
+      }
+      new_row->is_deleted = true;
+      table.free_row_slots.push_back(new_row->row_id);
+      res.ok = false;
+      res.error = ex.what();
+      return res;
     }
 
-    wal.appendFrame(WAL_OP_INSERT, active_tx.tx_id,
-                    tbl_name + " " + std::to_string(new_row->row_id));
+    {
+      std::string bpay;
+      WalCodec::putStr(bpay, tbl_name);
+      WalCodec::putU32(bpay, new_row->row_id);
+      WalCodec::putU16(bpay, static_cast<uint16_t>(table.columns.size()));
+      for (size_t c = 0; c < table.columns.size(); ++c) {
+        const Cell &cell = new_row->cells[c];
+        WalCodec::putU8(bpay, cell.state);
+        WalCodec::putU16(bpay, cell.count);
+        for (uint16_t i = 0; i < cell.count; ++i) {
+          WalCodec::putVal(bpay, cell.targetAt(i)->data);
+          WalCodec::putU64(bpay, cell.metaAt(i));
+        }
+      }
+      wal.appendFrame(WAL_OP_INSERT_ROW, active_tx.tx_id, bpay);
+    }
     res.logs.push_back(
         "[INSERT] Inserted RowID=" + std::to_string(new_row->row_id) +
         " into '" + tbl_name + "'");
@@ -2491,11 +2771,21 @@ public:
                       valueToString(new_val);
           return res;
         }
+        cell.ensureCanPush();
         bool is_new = false;
         PooledValue *pv =
             table.pools[set_col_idx]->intern(new_val, r_id, is_new);
         cell.pushSlot(pv, append_meta);
         cell.state = CELL_POPULATED;
+        {
+          std::string bpay;
+          WalCodec::putStr(bpay, tbl_name);
+          WalCodec::putStr(bpay, set_col);
+          WalCodec::putU32(bpay, r_id);
+          WalCodec::putVal(bpay, new_val);
+          WalCodec::putU64(bpay, append_meta);
+          wal.appendFrame(WAL_OP_APPEND_TAG, active_tx.tx_id, bpay);
+        }
         res.logs.push_back("[CoW APPEND] Interned " + valueToString(new_val) +
                            " into RowID=" + std::to_string(r_id));
       } else if (uop == UpdateOp::REMOVE) {
@@ -2507,6 +2797,14 @@ public:
             if (cell.count == 0)
               cell.state = CELL_EMPTY_LIST;
             table.pools[set_col_idx]->release(old_pv, r_id);
+            {
+              std::string bpay;
+              WalCodec::putStr(bpay, tbl_name);
+              WalCodec::putStr(bpay, set_col);
+              WalCodec::putU32(bpay, r_id);
+              WalCodec::putVal(bpay, new_val);
+              wal.appendFrame(WAL_OP_REMOVE_TAG, active_tx.tx_id, bpay);
+            }
             res.logs.push_back("[CoW REMOVE] Released " +
                                valueToString(new_val) +
                                " from RowID=" + std::to_string(r_id));
@@ -2520,9 +2818,8 @@ public:
           table.pools[set_col_idx]->release(cell.targetAt(i), r_id);
         }
         cell.count = 0;
-        if (is_set_null) {
-          cell.state = CELL_NULL;
-        } else {
+        cell.state = CELL_NULL;
+        if (!is_set_null) {
           bool is_new = false;
           PooledValue *pv =
               table.pools[set_col_idx]->intern(new_val, r_id, is_new);
@@ -2531,11 +2828,21 @@ public:
           res.logs.push_back("[CoW SWAP] Replaced cell with " +
                              valueToString(new_val) + " at " + pv->addrHex());
         }
+        {
+          std::string bpay;
+          WalCodec::putStr(bpay, tbl_name);
+          WalCodec::putStr(bpay, set_col);
+          WalCodec::putU32(bpay, r_id);
+          WalCodec::putU8(bpay, is_set_null ? 1 : 0);
+          if (!is_set_null) {
+            WalCodec::putVal(bpay, new_val);
+          }
+          wal.appendFrame(WAL_OP_SET_VALUE, active_tx.tx_id, bpay);
+        }
       }
       count_updated++;
     }
 
-    wal.appendFrame(WAL_OP_UPDATE, active_tx.tx_id, tbl_name);
     res.logs.push_back("[UPDATE] Updated " + std::to_string(count_updated) +
                        " rows in '" + tbl_name + "'");
     res.affected_table = tbl_name;
@@ -2694,9 +3001,14 @@ public:
       res.logs.push_back("[SLOT RECYCLE] RowID=" + std::to_string(r_id) +
                          " returned to free_row_slots stack");
       count_deleted++;
+      {
+        std::string bpay;
+        WalCodec::putStr(bpay, tbl_name);
+        WalCodec::putU32(bpay, r_id);
+        wal.appendFrame(WAL_OP_DELETE_ROW, active_tx.tx_id, bpay);
+      }
     }
 
-    wal.appendFrame(WAL_OP_DELETE, active_tx.tx_id, tbl_name);
     res.logs.push_back("[DELETE] Deleted " + std::to_string(count_deleted) +
                        " rows from '" + tbl_name + "'");
     res.affected_table = tbl_name;
@@ -2740,7 +3052,8 @@ public:
     }
     Table &table = *it->second;
 
-    // Parse optional WHERE (supports single predicate or AND-chained predicates)
+    // Parse optional WHERE (supports single predicate or AND-chained
+    // predicates)
     struct WherePred {
       std::string col;
       std::string op{"="};
@@ -2848,7 +3161,8 @@ public:
         }
       }
       if (all_hash_eq) {
-        // Check if all predicates target the same column (can use atomic multi-shard intersectValues)
+        // Check if all predicates target the same column (can use atomic
+        // multi-shard intersectValues)
         bool same_col = true;
         for (size_t i = 1; i < where_preds.size(); ++i) {
           if (where_preds[i].col != where_preds[0].col) {
@@ -2941,7 +3255,8 @@ public:
               for (const auto &r : table.rows) {
                 if (r) {
                   std::shared_lock<std::shared_mutex> rsl(
-                      table.row_stripes[r->row_id & (Table::NUM_ROW_STRIPES - 1)]);
+                      table.row_stripes[r->row_id &
+                                        (Table::NUM_ROW_STRIPES - 1)]);
                   if (!r->is_deleted && col_idx < r->cells.size() &&
                       r->cells[col_idx].state == CELL_NULL) {
                     pred_ids.push_back(r->row_id);
@@ -2953,7 +3268,8 @@ public:
               for (const auto &r : table.rows) {
                 if (r) {
                   std::shared_lock<std::shared_mutex> rsl(
-                      table.row_stripes[r->row_id & (Table::NUM_ROW_STRIPES - 1)]);
+                      table.row_stripes[r->row_id &
+                                        (Table::NUM_ROW_STRIPES - 1)]);
                   if (!r->is_deleted && col_idx < r->cells.size() &&
                       r->cells[col_idx].state != CELL_NULL) {
                     pred_ids.push_back(r->row_id);
@@ -3162,13 +3478,25 @@ public:
       bool ok = crashAndRecover(&rec_err);
       res.ok = ok;
       if (!ok) {
-        res.error = rec_err.empty() ? "Recovery failed: no checkpoint found"
-                                    : rec_err;
+        res.error =
+            rec_err.empty() ? "Recovery failed: no checkpoint found" : rec_err;
       } else {
         res.logs.push_back(
             "[CRASH RECOVERY] RAM wiped. Fresh pointers reconstructed from " +
             checkpoint_file);
       }
+      return res;
+    }
+
+    if (cmd == "CHECK") {
+      std::string err, summary;
+      if (!verifyInvariants(err, &summary)) {
+        res.ok = false;
+        res.error = err;
+        return res;
+      }
+      res.formatted_output = summary;
+      res.logs.push_back("[CHECK] " + summary);
       return res;
     }
 
@@ -3257,8 +3585,8 @@ public:
     if (cmd == "STATS") {
       std::ostringstream oss;
       oss << "Database Statistics:\n";
-      oss << "Allocated Heap Bytes: " << tracker.allocated_bytes.load()
-          << " / " << tracker.max_quota_bytes << " B\n";
+      oss << "Allocated Heap Bytes: " << tracker.allocated_bytes.load() << " / "
+          << tracker.max_quota_bytes << " B\n";
       oss << "Active Tables: " << catalog.size() << "\n";
       oss << "WAL LSN: " << wal.getLsn()
           << " (Total Frames: " << wal.getFrameCount() << ")\n";
@@ -3301,8 +3629,8 @@ public:
       bool ok = crashAndRecover(&rec_err);
       res.ok = ok;
       if (!ok) {
-        res.error = rec_err.empty() ? "Recovery failed: no checkpoint found"
-                                    : rec_err;
+        res.error =
+            rec_err.empty() ? "Recovery failed: no checkpoint found" : rec_err;
       } else {
         res.logs.push_back(
             "[CRASH RECOVERY] RAM wiped. Fresh pointers reconstructed from " +
@@ -3319,8 +3647,7 @@ public:
           size_t cnt = t.pools[c]->totalUniqueCount();
           out += "  &bull; " + t.name + "." + t.columns[c].name +
                  " [Hash: " + std::to_string(cnt) +
-                 " entries | Ordered: " + std::to_string(cnt) +
-                 " entries]\n";
+                 " entries | Ordered: " + std::to_string(cnt) + " entries]\n";
         }
       }
       res.logs.push_back(out);
@@ -3415,6 +3742,18 @@ public:
       return res;
     }
 
+    if (cmd == "CHECK") {
+      std::string err, summary;
+      if (!verifyInvariants(err, &summary)) {
+        res.ok = false;
+        res.error = err;
+        return res;
+      }
+      res.formatted_output = summary;
+      res.logs.push_back("[CHECK] " + summary);
+      return res;
+    }
+
     if (cmd == "BACKUP") {
       createCheckpoint();
       res.logs.push_back("Backup completed: checkpoint db.ckpt written.");
@@ -3424,6 +3763,8 @@ public:
     if (cmd == "HELP") {
       std::string out =
           ".backup ?DB? FILE      Backup DB into FILE\n"
+          ".check                 Verify pointer, ref_count, and posting-list "
+          "invariants\n"
           ".checkpoint            Flush WAL frames into checkpoint (db.ckpt)\n"
           ".dump ?TABLE?          Render database content as SQL\n"
           ".help                  Show this help text\n"
@@ -3445,79 +3786,251 @@ public:
   // Checkpoint with Pointer Swizzling & Crash Recovery
 
   bool createCheckpoint() {
-    std::unique_lock<std::shared_mutex> lock(catalog_mtx);
+    std::lock_guard<std::mutex> ck_lock(ckpt_mtx);
     std::string tmp_ckpt = checkpoint_file + ".tmp";
 
-    std::string buf;
-    buf.reserve(4096);
-    auto appendRaw = [&](const void *p, size_t n) {
-      buf.append(static_cast<const char *>(p), n);
+    // Flat snapshot structs: zero per-row/per-cell heap allocations and
+    // zero Value->string conversions for int64_t values during lock hold.
+    struct SnapPoolVal {
+      uint32_t value_id;
+      Value data;
+      std::vector<uint32_t> row_ids;
+    };
+    struct SnapCol {
+      std::string name;
+      uint8_t type_val;
+      bool is_multi;
+      bool is_primary_key;
+    };
+    struct SnapTable {
+      std::string name;
+      std::vector<SnapCol> columns;
+      std::vector<std::vector<SnapPoolVal>> pools;
+      uint32_t row_count{0};
+      std::vector<uint8_t> row_exists;
+      std::vector<uint32_t> live_row_ids;
+      std::vector<uint8_t> cell_states;
+      std::vector<uint16_t> cell_counts;
+      std::vector<uint32_t> slot_vids;
+      std::vector<uint64_t> slot_metas;
     };
 
-    uint64_t ckpt_lsn = wal.getLsn();
+    uint64_t ckpt_lsn = 0;
+    std::vector<SnapTable> snap_tables;
+
+    {
+      std::shared_lock<std::shared_mutex> lock(catalog_mtx);
+      ckpt_lsn = wal.reserveCheckpointLsn();
+      snap_tables.reserve(catalog.size());
+      for (const auto &pair : catalog) {
+        Table &t = *pair.second;
+        SnapTable st;
+        st.name = t.name;
+        const size_t ncols = t.columns.size();
+        st.columns.reserve(ncols);
+        for (const auto &col : t.columns) {
+          st.columns.push_back({col.name, static_cast<uint8_t>(col.type),
+                                col.is_multi, col.is_primary_key});
+        }
+
+        // Snapshot pools (each shard briefly locked under shared_lock inside
+        // forEachValue). Track seen value_ids in a flat O(1) bitset vector.
+        st.pools.resize(ncols);
+        std::vector<std::vector<uint8_t>> seen_vid(ncols);
+        for (size_t c = 0; c < ncols; ++c) {
+          ColumnPool &pool = *t.pools[c];
+          size_t approx = pool.totalUniqueCount();
+          st.pools[c].reserve(approx);
+          seen_vid[c].assign(approx + 64, 0);
+          pool.forEachValue([&](PooledValue *pv) {
+            if (pv->value_id >= seen_vid[c].size()) {
+              seen_vid[c].resize(pv->value_id + 1, 0);
+            }
+            seen_vid[c][pv->value_id] = 1;
+            st.pools[c].push_back({pv->value_id, pv->data, pv->row_ids});
+          });
+        }
+
+        // Snapshot rows into flat contiguous vectors under rows_vec_mtx +
+        // per-row stripe shared_lock
+        {
+          std::shared_lock<std::shared_mutex> rvl(t.rows_vec_mtx);
+          const size_t nrows = t.rows.size();
+          st.row_count = static_cast<uint32_t>(nrows);
+          st.row_exists.assign(nrows, 0);
+          st.live_row_ids.reserve(nrows);
+          st.cell_states.reserve(nrows * ncols);
+          st.cell_counts.reserve(nrows * ncols);
+          st.slot_vids.reserve(nrows * ncols * 2);
+          st.slot_metas.reserve(nrows * ncols * 2);
+
+          for (size_t r_idx = 0; r_idx < nrows; ++r_idx) {
+            std::shared_lock<std::shared_mutex> rsl(
+                t.row_stripes[r_idx & (Table::NUM_ROW_STRIPES - 1)]);
+            const auto &r = t.rows[r_idx];
+            if (r && !r->is_deleted) {
+              st.row_exists[r_idx] = 1;
+              st.live_row_ids.push_back(r->row_id);
+              for (size_t c = 0; c < ncols; ++c) {
+                if (c < r->cells.size()) {
+                  const Cell &cell = r->cells[c];
+                  st.cell_states.push_back(cell.state);
+                  st.cell_counts.push_back(cell.count);
+                  for (uint16_t i = 0; i < cell.count; ++i) {
+                    PooledValue *pv = cell.targetAt(i);
+                    uint32_t v_id = pv->value_id;
+                    uint64_t meta = cell.metaAt(i);
+                    st.slot_vids.push_back(v_id);
+                    st.slot_metas.push_back(meta);
+                    // Ensure any value interned concurrently after pool
+                    // snapshot is present
+                    if (v_id >= seen_vid[c].size()) {
+                      seen_vid[c].resize(v_id + 1, 0);
+                    }
+                    if (!seen_vid[c][v_id]) {
+                      seen_vid[c][v_id] = 1;
+                      st.pools[c].push_back({v_id, pv->data, {r->row_id}});
+                    }
+                  }
+                } else {
+                  st.cell_states.push_back(CELL_NULL);
+                  st.cell_counts.push_back(0);
+                }
+              }
+            }
+          }
+        }
+        snap_tables.push_back(std::move(st));
+      }
+    } // All catalog/row/pool locks released before streaming serialization & I/O!
+
+    // 1. Stream serialized checkpoint to db.ckpt.tmp in 2 MB chunks with
+    // incremental CRC32
+    int fd = ::open(tmp_ckpt.c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0644);
+    if (fd < 0)
+      return false;
+
+    static constexpr size_t STREAM_CHUNK_BYTES = 2 * 1024 * 1024;
+    std::vector<uint8_t> stream_buf;
+    stream_buf.reserve(STREAM_CHUNK_BYTES + 4096);
+    uint32_t crc_state = 0xFFFFFFFFU;
+    bool ok = true;
+
+    auto flushStream = [&]() {
+      if (!ok || stream_buf.empty())
+        return;
+      crc_state = CRC32::update(crc_state, stream_buf.data(), stream_buf.size());
+      if (!WriteAheadLog::writeAll(fd, stream_buf.data(), stream_buf.size())) {
+        ok = false;
+      }
+      stream_buf.clear();
+    };
+
+    auto appendRaw = [&](const void *p, size_t n) {
+      if (!ok || n == 0)
+        return;
+      if (n >= STREAM_CHUNK_BYTES) {
+        flushStream();
+        if (!ok)
+          return;
+        const uint8_t *up = static_cast<const uint8_t *>(p);
+        crc_state = CRC32::update(crc_state, up, n);
+        if (!WriteAheadLog::writeAll(fd, p, n)) {
+          ok = false;
+        }
+        return;
+      }
+      const uint8_t *up = static_cast<const uint8_t *>(p);
+      stream_buf.insert(stream_buf.end(), up, up + n);
+      if (stream_buf.size() >= STREAM_CHUNK_BYTES) {
+        flushStream();
+      }
+    };
+
+    auto appendInt64Str = [&](int64_t v) {
+      char tmp[32];
+      uint64_t uv = (v < 0) ? (0ULL - static_cast<uint64_t>(v))
+                            : static_cast<uint64_t>(v);
+      size_t idx = sizeof(tmp);
+      do {
+        tmp[--idx] = static_cast<char>('0' + (uv % 10));
+        uv /= 10;
+      } while (uv > 0);
+      if (v < 0) {
+        tmp[--idx] = '-';
+      }
+      uint32_t len = static_cast<uint32_t>(sizeof(tmp) - idx);
+      appendRaw(&len, sizeof(len));
+      appendRaw(tmp + idx, len);
+    };
+
     uint32_t ver = CDB_FORMAT_VERSION;
     appendRaw(CDB_CKPT_MAGIC, 4);
     appendRaw(&ver, sizeof(ver));
     appendRaw(&ckpt_lsn, sizeof(ckpt_lsn));
 
-    uint32_t table_count = static_cast<uint32_t>(catalog.size());
+    uint32_t table_count = static_cast<uint32_t>(snap_tables.size());
     appendRaw(&table_count, sizeof(table_count));
 
-    for (const auto &pair : catalog) {
-      Table &t = *pair.second;
+    for (const auto &t : snap_tables) {
       uint32_t name_len = static_cast<uint32_t>(t.name.size());
       appendRaw(&name_len, sizeof(name_len));
       appendRaw(t.name.data(), name_len);
 
-      // Columns
       uint32_t col_count = static_cast<uint32_t>(t.columns.size());
       appendRaw(&col_count, sizeof(col_count));
       for (const auto &col : t.columns) {
         uint32_t cname_len = static_cast<uint32_t>(col.name.size());
         appendRaw(&cname_len, sizeof(cname_len));
         appendRaw(col.name.data(), cname_len);
-        uint8_t type_val = static_cast<uint8_t>(col.type);
-        appendRaw(&type_val, sizeof(type_val));
+        appendRaw(&col.type_val, sizeof(col.type_val));
         appendRaw(&col.is_multi, sizeof(col.is_multi));
         appendRaw(&col.is_primary_key, sizeof(col.is_primary_key));
       }
 
-      // Pool values with swizzled ValueID + bulk sorted row_ids
       for (size_t c = 0; c < t.columns.size(); ++c) {
-        ColumnPool &pool = *t.pools[c];
-        uint32_t pool_size = static_cast<uint32_t>(pool.totalUniqueCount());
+        uint32_t pool_size = static_cast<uint32_t>(t.pools[c].size());
         appendRaw(&pool_size, sizeof(pool_size));
-        pool.forEachValue([&](PooledValue *pv) {
-          appendRaw(&pv->value_id, sizeof(pv->value_id));
-          std::string val_str = valueToString(pv->data);
-          uint32_t val_len = static_cast<uint32_t>(val_str.size());
-          appendRaw(&val_len, sizeof(val_len));
-          appendRaw(val_str.data(), val_len);
-          uint32_t rids_cnt = static_cast<uint32_t>(pv->row_ids.size());
+        for (const auto &pv : t.pools[c]) {
+          appendRaw(&pv.value_id, sizeof(pv.value_id));
+          if (std::holds_alternative<int64_t>(pv.data)) {
+            appendInt64Str(std::get<int64_t>(pv.data));
+          } else {
+            std::string val_str = valueToString(pv.data);
+            uint32_t val_len = static_cast<uint32_t>(val_str.size());
+            appendRaw(&val_len, sizeof(val_len));
+            appendRaw(val_str.data(), val_len);
+          }
+          uint32_t rids_cnt = static_cast<uint32_t>(pv.row_ids.size());
           appendRaw(&rids_cnt, sizeof(rids_cnt));
           if (rids_cnt > 0) {
-            appendRaw(pv->row_ids.data(), rids_cnt * sizeof(uint32_t));
+            appendRaw(pv.row_ids.data(), rids_cnt * sizeof(uint32_t));
           }
-        });
+        }
       }
 
-      // Rows with swizzled pointers (Cell -> ValueID[])
-      uint32_t row_count = static_cast<uint32_t>(t.rows.size());
-      appendRaw(&row_count, sizeof(row_count));
-      for (const auto &r : t.rows) {
-        bool exists = (r && !r->is_deleted);
+      appendRaw(&t.row_count, sizeof(t.row_count));
+      size_t live_idx = 0;
+      size_t cell_idx = 0;
+      size_t slot_idx = 0;
+      const uint32_t r_cols = static_cast<uint32_t>(t.columns.size());
+      for (uint32_t r_i = 0; r_i < t.row_count; ++r_i) {
+        bool exists = (t.row_exists[r_i] != 0);
         appendRaw(&exists, sizeof(exists));
         if (exists) {
-          appendRaw(&r->row_id, sizeof(r->row_id));
-          uint32_t r_cols = static_cast<uint32_t>(r->cells.size());
+          uint32_t rid = t.live_row_ids[live_idx++];
+          appendRaw(&rid, sizeof(rid));
           appendRaw(&r_cols, sizeof(r_cols));
-          for (const auto &cell : r->cells) {
-            appendRaw(&cell.state, sizeof(cell.state));
-            uint16_t count = cell.count;
+          for (uint32_t c = 0; c < r_cols; ++c) {
+            uint8_t state = t.cell_states[cell_idx];
+            uint16_t count = t.cell_counts[cell_idx];
+            cell_idx++;
+            appendRaw(&state, sizeof(state));
             appendRaw(&count, sizeof(count));
             for (uint16_t i = 0; i < count; ++i) {
-              uint32_t v_id = cell.targetAt(i)->value_id;
-              uint64_t meta = cell.metaAt(i);
+              uint32_t v_id = t.slot_vids[slot_idx];
+              uint64_t meta = t.slot_metas[slot_idx];
+              slot_idx++;
               appendRaw(&v_id, sizeof(v_id));
               appendRaw(&meta, sizeof(meta));
             }
@@ -3526,15 +4039,11 @@ public:
       }
     }
 
-    uint32_t ckpt_crc = CRC32::calculate(
-        reinterpret_cast<const uint8_t *>(buf.data()), buf.size());
-    appendRaw(&ckpt_crc, sizeof(ckpt_crc));
-
-    // 1. Write to db.ckpt.tmp, fsync, close
-    int fd = ::open(tmp_ckpt.c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0644);
-    if (fd < 0)
-      return false;
-    bool ok = WriteAheadLog::writeAll(fd, buf.data(), buf.size());
+    flushStream();
+    uint32_t ckpt_crc = ~crc_state;
+    if (ok && !WriteAheadLog::writeAll(fd, &ckpt_crc, sizeof(ckpt_crc))) {
+      ok = false;
+    }
     if (ok && ::fsync(fd) != 0)
       ok = false;
     ::close(fd);
@@ -3571,208 +4080,280 @@ public:
     catalog.clear();
     tracker.allocated_bytes.store(0);
 
-    // Recover from checkpoint
-    int cfd = ::open(checkpoint_file.c_str(), O_RDONLY);
-    if (cfd < 0) {
-      if (err_out)
-        *err_out = "Recovery failed: no checkpoint found";
-      lock.unlock();
-      seedDefaultCatalog();
-      return false;
-    }
-    struct stat cst {};
-    if (::fstat(cfd, &cst) != 0 ||
-        cst.st_size < static_cast<off_t>(4 + sizeof(uint32_t) +
-                                         sizeof(uint64_t) + sizeof(uint32_t) +
-                                         sizeof(uint32_t))) {
-      ::close(cfd);
-      if (err_out)
-        *err_out = "Recovery failed: checkpoint file is truncated or unreadable";
-      return false;
-    }
-    std::string cbuf(static_cast<size_t>(cst.st_size), '\0');
-    size_t cread = 0;
-    while (cread < cbuf.size()) {
-      ssize_t n = ::read(cfd, &cbuf[cread], cbuf.size() - cread);
-      if (n <= 0)
-        break;
-      cread += static_cast<size_t>(n);
-    }
-    ::close(cfd);
-    if (cread != cbuf.size()) {
-      if (err_out)
-        *err_out = "Recovery failed: short read on checkpoint";
-      return false;
-    }
-
-    size_t cpos = 0;
-    auto readC = [&](void *dst, size_t n) -> bool {
-      if (cpos + n > cbuf.size() - sizeof(uint32_t))
-        return false;
-      std::memcpy(dst, cbuf.data() + cpos, n);
-      cpos += n;
-      return true;
-    };
-
-    char magic[4]{};
-    uint32_t ver = 0;
-    if (!readC(magic, 4) || std::memcmp(magic, CDB_CKPT_MAGIC, 4) != 0) {
-      if (err_out)
-        *err_out = "Recovery failed: invalid checkpoint magic header";
-      return false;
-    }
-    if (!readC(&ver, sizeof(ver)) || ver != CDB_FORMAT_VERSION) {
-      if (err_out)
-        *err_out = "Recovery failed: incompatible checkpoint format version " +
-                   std::to_string(ver);
-      return false;
-    }
-
-    uint32_t expected_crc = 0;
-    std::memcpy(&expected_crc, cbuf.data() + cbuf.size() - sizeof(uint32_t),
-                sizeof(uint32_t));
-    uint32_t actual_ckpt_crc = CRC32::calculate(
-        reinterpret_cast<const uint8_t *>(cbuf.data()),
-        cbuf.size() - sizeof(uint32_t));
-    if (actual_ckpt_crc != expected_crc) {
-      if (err_out)
-        *err_out = "Recovery failed: checkpoint CRC32 checksum mismatch";
-      return false;
-    }
-
     uint64_t ckpt_lsn = 0;
-    uint32_t table_count = 0;
-    if (!readC(&ckpt_lsn, sizeof(ckpt_lsn)) ||
-        !readC(&table_count, sizeof(table_count))) {
-      if (err_out)
-        *err_out = "Recovery failed: truncated checkpoint header";
-      return false;
-    }
 
-    for (uint32_t t_i = 0; t_i < table_count; ++t_i) {
-      uint32_t name_len = 0;
-      if (!readC(&name_len, sizeof(name_len))) {
-        if (err_out) *err_out = "Recovery failed: truncated checkpoint table";
+    // Recover from checkpoint in an inner scope so cbuf is freed before WAL replay
+    {
+      int cfd = ::open(checkpoint_file.c_str(), O_RDONLY);
+      if (cfd < 0) {
+        if (err_out)
+          *err_out = "Recovery failed: no checkpoint found";
+        lock.unlock();
+        seedDefaultCatalog();
         return false;
       }
-      std::string tname(name_len, '\0');
-      if (name_len > 0 && !readC(&tname[0], name_len)) {
-        if (err_out) *err_out = "Recovery failed: truncated checkpoint table name";
+      struct stat cst{};
+      if (::fstat(cfd, &cst) != 0 ||
+          cst.st_size <
+              static_cast<off_t>(4 + sizeof(uint32_t) + sizeof(uint64_t) +
+                                 sizeof(uint32_t) + sizeof(uint32_t))) {
+        ::close(cfd);
+        if (err_out)
+          *err_out =
+              "Recovery failed: checkpoint file is truncated or unreadable";
+        return false;
+      }
+      std::string cbuf(static_cast<size_t>(cst.st_size), '\0');
+      size_t cread = 0;
+      while (cread < cbuf.size()) {
+        ssize_t n = ::read(cfd, &cbuf[cread], cbuf.size() - cread);
+        if (n <= 0)
+          break;
+        cread += static_cast<size_t>(n);
+      }
+      ::close(cfd);
+      if (cread != cbuf.size()) {
+        if (err_out)
+          *err_out = "Recovery failed: short read on checkpoint";
         return false;
       }
 
-      auto table = std::make_unique<Table>(tname, t_i + 1);
+      const size_t data_end = cbuf.size() - sizeof(uint32_t);
+      size_t cpos = 0;
+      auto readC = [&](void *dst, size_t n) -> bool {
+        if (n > data_end - cpos)
+          return false;
+        std::memcpy(dst, cbuf.data() + cpos, n);
+        cpos += n;
+        return true;
+      };
 
-      uint32_t col_count = 0;
-      if (!readC(&col_count, sizeof(col_count))) {
-        if (err_out) *err_out = "Recovery failed: truncated checkpoint columns";
+      char magic[4]{};
+      uint32_t ver = 0;
+      if (!readC(magic, 4) || std::memcmp(magic, CDB_CKPT_MAGIC, 4) != 0) {
+        if (err_out)
+          *err_out = "Recovery failed: invalid checkpoint magic header";
         return false;
       }
-      for (uint32_t c_i = 0; c_i < col_count; ++c_i) {
-        uint32_t cname_len = 0;
-        if (!readC(&cname_len, sizeof(cname_len))) return false;
-        std::string cname(cname_len, '\0');
-        if (cname_len > 0 && !readC(&cname[0], cname_len)) return false;
+      if (!readC(&ver, sizeof(ver)) || ver != CDB_FORMAT_VERSION) {
+        if (err_out)
+          *err_out =
+              "Recovery failed: incompatible checkpoint format version " +
+              std::to_string(ver);
+        return false;
+      }
 
-        ColumnDef col;
-        col.name = cname;
-        uint8_t type_val = 0;
-        if (!readC(&type_val, sizeof(type_val)) ||
-            !readC(&col.is_multi, sizeof(col.is_multi)) ||
-            !readC(&col.is_primary_key, sizeof(col.is_primary_key))) {
+      uint32_t expected_crc = 0;
+      std::memcpy(&expected_crc, cbuf.data() + data_end, sizeof(uint32_t));
+      uint32_t actual_ckpt_crc = CRC32::calculate(
+          reinterpret_cast<const uint8_t *>(cbuf.data()), data_end);
+      if (actual_ckpt_crc != expected_crc) {
+        if (err_out)
+          *err_out = "Recovery failed: checkpoint CRC32 checksum mismatch";
+        return false;
+      }
+
+      uint32_t table_count = 0;
+      if (!readC(&ckpt_lsn, sizeof(ckpt_lsn)) ||
+          !readC(&table_count, sizeof(table_count))) {
+        if (err_out)
+          *err_out = "Recovery failed: truncated checkpoint header";
+        return false;
+      }
+
+      auto parseInt64Slice = [](const char *s, size_t len, int64_t &out) -> bool {
+        if (len == 0)
+          return false;
+        size_t i = 0;
+        bool neg = false;
+        if (s[0] == '-') {
+          neg = true;
+          i = 1;
+        } else if (s[0] == '+') {
+          i = 1;
+        }
+        if (i >= len)
+          return false;
+        uint64_t acc = 0;
+        for (; i < len; ++i) {
+          unsigned char ch = static_cast<unsigned char>(s[i]);
+          if (ch < '0' || ch > '9')
+            return false;
+          acc = acc * 10 + static_cast<uint64_t>(ch - '0');
+        }
+        out = neg ? static_cast<int64_t>(0ULL - acc)
+                  : static_cast<int64_t>(acc);
+        return true;
+      };
+
+      for (uint32_t t_i = 0; t_i < table_count; ++t_i) {
+        uint32_t name_len = 0;
+        if (!readC(&name_len, sizeof(name_len)) || name_len > data_end - cpos) {
+          if (err_out)
+            *err_out = "Recovery failed: truncated checkpoint table";
           return false;
         }
-        col.type = static_cast<ColumnType>(type_val);
-        table->addColumn(col);
-      }
+        std::string tname(cbuf.data() + cpos, name_len);
+        cpos += name_len;
 
-      // Restore Column Pools & ValueID mapping
-      std::vector<std::unordered_map<uint32_t, PooledValue *>> col_id_to_pv(
-          table->columns.size());
-      for (size_t c = 0; c < table->columns.size(); ++c) {
-        uint32_t pool_size = 0;
-        if (!readC(&pool_size, sizeof(pool_size))) return false;
-        table->pools[c]->reserveShards(pool_size);
-        col_id_to_pv[c].reserve(pool_size);
-        for (uint32_t p_i = 0; p_i < pool_size; ++p_i) {
-          uint32_t v_id = 0;
-          uint32_t val_len = 0;
-          if (!readC(&v_id, sizeof(v_id)) || !readC(&val_len, sizeof(val_len)))
+        auto table = std::make_unique<Table>(tname, t_i + 1);
+
+        uint32_t col_count = 0;
+        if (!readC(&col_count, sizeof(col_count)) ||
+            col_count > data_end - cpos) {
+          if (err_out)
+            *err_out = "Recovery failed: truncated checkpoint columns";
+          return false;
+        }
+        for (uint32_t c_i = 0; c_i < col_count; ++c_i) {
+          uint32_t cname_len = 0;
+          if (!readC(&cname_len, sizeof(cname_len)) ||
+              cname_len > data_end - cpos)
             return false;
-          std::string v_str(val_len, '\0');
-          if (val_len > 0 && !readC(&v_str[0], val_len)) return false;
+          std::string cname(cbuf.data() + cpos, cname_len);
+          cpos += cname_len;
 
-          uint32_t rids_cnt = 0;
-          if (!readC(&rids_cnt, sizeof(rids_cnt))) return false;
+          ColumnDef col;
+          col.name = cname;
+          uint8_t type_val = 0;
+          if (!readC(&type_val, sizeof(type_val)) ||
+              !readC(&col.is_multi, sizeof(col.is_multi)) ||
+              !readC(&col.is_primary_key, sizeof(col.is_primary_key))) {
+            return false;
+          }
+          col.type = static_cast<ColumnType>(type_val);
+          table->addColumn(col);
+        }
 
-          Value val = v_str;
-          if (table->columns[c].type == ColumnType::INT) {
-            try {
-              val = static_cast<int64_t>(std::stoll(v_str));
-            } catch (...) {
+        // Restore Column Pools & ValueID mapping (flat O(1) vector + overflow map)
+        struct IdLookup {
+          std::vector<PooledValue *> vec;
+          std::unordered_map<uint32_t, PooledValue *> overflow;
+          size_t max_vec_cap{0};
+          void init(uint32_t pool_size) {
+            max_vec_cap = static_cast<size_t>(pool_size) * 4 + 1024;
+            vec.assign(static_cast<size_t>(pool_size) + 64, nullptr);
+          }
+          void set(uint32_t vid, PooledValue *pv) {
+            if (vid < max_vec_cap) {
+              if (vid >= vec.size())
+                vec.resize(vid + 1, nullptr);
+              vec[vid] = pv;
+            } else {
+              overflow[vid] = pv;
             }
           }
-
-          // Fresh allocation at new ASLR address in SlabArena + bulk posting load
-          PooledValue *fresh_pv = table->pools[c]->allocRecovered(v_id, val);
-          if (rids_cnt > 0) {
-            fresh_pv->row_ids.resize(rids_cnt);
-            if (!readC(fresh_pv->row_ids.data(), rids_cnt * sizeof(uint32_t)))
-              return false;
-            MemoryTracker::recordAlloc(fresh_pv->row_ids.capacity() *
-                                       sizeof(uint32_t));
+          PooledValue *get(uint32_t vid) const {
+            if (vid < vec.size())
+              return vec[vid];
+            auto it = overflow.find(vid);
+            return (it != overflow.end()) ? it->second : nullptr;
           }
-          col_id_to_pv[c][v_id] = fresh_pv;
-        }
-      }
+        };
 
-      // Restore Rows & Swizzle ValueID back to fresh heap pointers!
-      uint32_t row_count = 0;
-      if (!readC(&row_count, sizeof(row_count))) return false;
-      table->rows.resize(row_count);
-
-      for (uint32_t r_i = 0; r_i < row_count; ++r_i) {
-        bool exists = false;
-        if (!readC(&exists, sizeof(exists))) return false;
-        if (exists) {
-          auto row = std::make_shared<Row>();
-          uint32_t r_cols = 0;
-          if (!readC(&row->row_id, sizeof(row->row_id)) ||
-              !readC(&r_cols, sizeof(r_cols)))
+        std::vector<IdLookup> col_id_to_pv(table->columns.size());
+        for (size_t c = 0; c < table->columns.size(); ++c) {
+          uint32_t pool_size = 0;
+          if (!readC(&pool_size, sizeof(pool_size)) ||
+              pool_size > data_end - cpos)
             return false;
-          row->col_count = static_cast<uint16_t>(r_cols);
-          row->cells.resize(r_cols);
+          table->pools[c]->reserveShards(pool_size);
+          col_id_to_pv[c].init(pool_size);
+          const bool is_int_col = (table->columns[c].type == ColumnType::INT);
 
-          for (uint32_t c = 0; c < r_cols; ++c) {
-            Cell &cell = row->cells[c];
-            uint16_t count = 0;
-            if (!readC(&cell.state, sizeof(cell.state)) ||
-                !readC(&count, sizeof(count)))
+          for (uint32_t p_i = 0; p_i < pool_size; ++p_i) {
+            uint32_t v_id = 0;
+            uint32_t val_len = 0;
+            if (!readC(&v_id, sizeof(v_id)) ||
+                !readC(&val_len, sizeof(val_len)) ||
+                val_len > data_end - cpos)
               return false;
-            cell.allocate(count > 0 ? count : 1);
-            for (uint16_t i = 0; i < count; ++i) {
-              uint32_t v_id = 0;
-              uint64_t meta = 0;
-              if (!readC(&v_id, sizeof(v_id)) || !readC(&meta, sizeof(meta)))
+            const char *v_ptr = cbuf.data() + cpos;
+            cpos += val_len;
+
+            uint32_t rids_cnt = 0;
+            if (!readC(&rids_cnt, sizeof(rids_cnt)) ||
+                static_cast<size_t>(rids_cnt) * sizeof(uint32_t) >
+                    data_end - cpos)
+              return false;
+
+            Value val;
+            int64_t parsed_int = 0;
+            if (is_int_col && parseInt64Slice(v_ptr, val_len, parsed_int)) {
+              val.emplace<int64_t>(parsed_int);
+            } else {
+              val.emplace<std::string>(v_ptr, val_len);
+            }
+
+            PooledValue *fresh_pv = table->pools[c]->allocRecovered(v_id, val);
+            if (rids_cnt > 0) {
+              fresh_pv->row_ids.resize(rids_cnt);
+              std::memcpy(fresh_pv->row_ids.data(), cbuf.data() + cpos,
+                          static_cast<size_t>(rids_cnt) * sizeof(uint32_t));
+              cpos += static_cast<size_t>(rids_cnt) * sizeof(uint32_t);
+              MemoryTracker::recordAlloc(fresh_pv->row_ids.capacity() *
+                                         sizeof(uint32_t));
+            }
+            col_id_to_pv[c].set(v_id, fresh_pv);
+          }
+        }
+
+        // Restore Rows & Swizzle ValueID back to fresh heap pointers!
+        uint32_t row_count = 0;
+        if (!readC(&row_count, sizeof(row_count)) ||
+            row_count > data_end - cpos)
+          return false;
+        table->rows.resize(row_count);
+
+        for (uint32_t r_i = 0; r_i < row_count; ++r_i) {
+          bool exists = false;
+          if (!readC(&exists, sizeof(exists)))
+            return false;
+          if (exists) {
+            auto row = std::make_shared<Row>();
+            uint32_t r_cols = 0;
+            if (!readC(&row->row_id, sizeof(row->row_id)) ||
+                !readC(&r_cols, sizeof(r_cols)) ||
+                r_cols > data_end - cpos)
+              return false;
+            row->col_count = static_cast<uint16_t>(r_cols);
+            row->trackCellsAllocation(r_cols);
+
+            for (uint32_t c = 0; c < r_cols; ++c) {
+              Cell &cell = row->cells[c];
+              uint16_t count = 0;
+              if (!readC(&cell.state, sizeof(cell.state)) ||
+                  !readC(&count, sizeof(count)))
                 return false;
-              PooledValue *target_pv =
-                  (c < col_id_to_pv.size()) ? col_id_to_pv[c][v_id] : nullptr;
-              if (target_pv) {
-                cell.pushSlot(target_pv, meta);
-                target_pv->ref_count.fetch_add(1, std::memory_order_relaxed);
+              if (count > Cell::SBO_CAPACITY) {
+                cell.allocate(count);
+              }
+              for (uint16_t i = 0; i < count; ++i) {
+                uint32_t v_id = 0;
+                uint64_t meta = 0;
+                if (!readC(&v_id, sizeof(v_id)) || !readC(&meta, sizeof(meta)))
+                  return false;
+                PooledValue *target_pv = (c < col_id_to_pv.size())
+                                             ? col_id_to_pv[c].get(v_id)
+                                             : nullptr;
+                if (target_pv) {
+                  cell.pushSlot(target_pv, meta);
+                  target_pv->ref_count.fetch_add(1, std::memory_order_relaxed);
+                }
               }
             }
+            table->rows[r_i] = std::move(row);
+          } else {
+            table->free_row_slots.push_back(r_i);
           }
-          table->rows[r_i] = row;
-        } else {
-          table->free_row_slots.push_back(r_i);
         }
+
+        catalog[tname] = std::move(table);
       }
+    } // cbuf freed here before WAL replay!
 
-      catalog[tname] = std::move(table);
-    }
-
-    // Read & validate WAL frames: distinguish EOF tail truncation vs mid-log corruption
+    // Read & validate WAL frames: distinguish EOF tail truncation vs mid-log
+    // corruption
     std::vector<WalRecord> replay_frames;
     uint64_t prev_lsn = 0;
     uint64_t max_valid_lsn = ckpt_lsn;
@@ -3782,7 +4363,7 @@ public:
     {
       int wfd = ::open(wal.getWalPath().c_str(), O_RDONLY);
       if (wfd >= 0) {
-        struct stat wst {};
+        struct stat wst{};
         off_t file_size = (::fstat(wfd, &wst) == 0) ? wst.st_size : 0;
         off_t pos = 0;
 
@@ -3808,7 +4389,8 @@ public:
           size_t hdr_got = 0;
           if (!readExact(&hdr, sizeof(hdr), hdr_got)) {
             ::close(wfd);
-            if (err_out) *err_out = "WAL read error";
+            if (err_out)
+              *err_out = "WAL read error";
             return false;
           }
           if (hdr_got == 0)
@@ -3820,10 +4402,10 @@ public:
           }
           pos += static_cast<off_t>(hdr_got);
 
-          bool hdr_valid = (hdr.magic == CDB_WAL_MAGIC &&
-                            hdr.version == CDB_FORMAT_VERSION &&
-                            hdr.payload_len <= (64U * 1024U * 1024U) &&
-                            hdr.lsn > prev_lsn);
+          bool hdr_valid =
+              (hdr.magic == CDB_WAL_MAGIC &&
+               hdr.version == CDB_FORMAT_VERSION &&
+               hdr.payload_len <= (64U * 1024U * 1024U) && hdr.lsn > prev_lsn);
           if (!hdr_valid) {
             if (pos >= file_size) {
               // Corrupt header at very end of file (no trailing bytes)
@@ -3832,7 +4414,8 @@ public:
             }
             ::close(wfd);
             if (err_out) {
-              *err_out = "WAL mid-log corruption: invalid magic/version/LSN at offset " +
+              *err_out = "WAL mid-log corruption: invalid magic/version/LSN at "
+                         "offset " +
                          std::to_string(valid_end_offset);
             }
             return false;
@@ -3843,7 +4426,8 @@ public:
           if (hdr.payload_len > 0) {
             if (!readExact(&payload[0], hdr.payload_len, pay_got)) {
               ::close(wfd);
-              if (err_out) *err_out = "WAL payload read error";
+              if (err_out)
+                *err_out = "WAL payload read error";
               return false;
             }
             if (pay_got < hdr.payload_len) {
@@ -3900,34 +4484,264 @@ public:
     wal.setLsn(max_valid_lsn + 1);
     lock.unlock();
 
-    // Replay committed post-checkpoint WAL frames (discarding uncommitted trailing tx)
+    // Replay committed post-checkpoint WAL frames (discarding uncommitted
+    // trailing tx)
     if (!replay_frames.empty()) {
       replaying_wal = true;
-      wal.setSuppressAppend(true);
+      auto releaseRowCells = [](Table &tbl, Row &r) {
+        for (size_t c = 0; c < tbl.columns.size() && c < r.cells.size(); ++c) {
+          Cell &cell = r.cells[c];
+          for (uint16_t i = 0; i < cell.count; ++i) {
+            if (cell.targetAt(i)) {
+              tbl.pools[c]->release(cell.targetAt(i), r.row_id);
+            }
+          }
+          cell.freeStorage();
+        }
+      };
+      auto prepareRowOverwrite = [&](Table &tbl, uint32_t rid) {
+        if (rid < tbl.rows.size() && tbl.rows[rid]) {
+          if (!tbl.rows[rid]->is_deleted) {
+            releaseRowCells(tbl, *tbl.rows[rid]);
+          }
+          tbl.rows[rid].reset();
+        }
+        auto fit = std::find(tbl.free_row_slots.begin(),
+                             tbl.free_row_slots.end(), rid);
+        if (fit != tbl.free_row_slots.end()) {
+          tbl.free_row_slots.erase(fit);
+        }
+      };
+
+      auto applyBinaryWalRecord = [&](const WalRecord &rec) {
+        if (rec.op_type == WAL_OP_SQL) {
+          executeBatch(rec.payload);
+          return;
+        }
+        size_t p = 0;
+        if (rec.op_type == WAL_OP_INSERT_ROW) {
+          std::string tbl_name;
+          uint32_t row_id = 0;
+          uint16_t col_cnt = 0;
+          if (!WalCodec::getStr(rec.payload, p, tbl_name) ||
+              !WalCodec::getU32(rec.payload, p, row_id) ||
+              !WalCodec::getU16(rec.payload, p, col_cnt))
+            return;
+          std::shared_lock<std::shared_mutex> lock(catalog_mtx);
+          auto tit = catalog.find(tbl_name);
+          if (tit == catalog.end())
+            return;
+          Table &tbl = *tit->second;
+          auto new_row = std::make_shared<Row>();
+          new_row->row_id = row_id;
+          new_row->created_tx_id = rec.tx_id;
+          new_row->expired_tx_id = UINT64_MAX;
+          new_row->col_count = static_cast<uint16_t>(tbl.columns.size());
+          new_row->trackCellsAllocation(tbl.columns.size());
+          for (uint16_t c = 0; c < col_cnt && c < tbl.columns.size(); ++c) {
+            uint8_t state = CELL_NULL;
+            uint16_t cnt = 0;
+            if (!WalCodec::getU8(rec.payload, p, state) ||
+                !WalCodec::getU16(rec.payload, p, cnt)) {
+              releaseRowCells(tbl, *new_row);
+              return;
+            }
+            Cell &cell = new_row->cells[c];
+            cell.state = state;
+            if (cnt > 0)
+              cell.allocate(cnt);
+            for (uint16_t i = 0; i < cnt; ++i) {
+              Value val;
+              uint64_t meta = 0;
+              if (!WalCodec::getVal(rec.payload, p, val) ||
+                  !WalCodec::getU64(rec.payload, p, meta)) {
+                releaseRowCells(tbl, *new_row);
+                return;
+              }
+              bool is_new = false;
+              PooledValue *pv = tbl.pools[c]->intern(val, row_id, is_new);
+              cell.pushSlot(pv, meta);
+            }
+          }
+          std::unique_lock<std::shared_mutex> rvl(tbl.rows_vec_mtx);
+          if (row_id >= tbl.rows.size())
+            tbl.rows.resize(row_id + 1);
+          prepareRowOverwrite(tbl, row_id);
+          tbl.rows[row_id] = std::move(new_row);
+        } else if (rec.op_type == WAL_OP_INSERT_TAGS) {
+          std::string tbl_name, col_name;
+          uint32_t row_id = 0, n = 0;
+          if (!WalCodec::getStr(rec.payload, p, tbl_name) ||
+              !WalCodec::getStr(rec.payload, p, col_name) ||
+              !WalCodec::getU32(rec.payload, p, row_id) ||
+              !WalCodec::getU32(rec.payload, p, n))
+            return;
+          std::shared_lock<std::shared_mutex> lock(catalog_mtx);
+          auto tit = catalog.find(tbl_name);
+          if (tit == catalog.end())
+            return;
+          Table &tbl = *tit->second;
+          auto cit = tbl.col_map.find(col_name);
+          if (cit == tbl.col_map.end())
+            return;
+          size_t tag_col_idx = cit->second;
+          auto new_row = std::make_shared<Row>();
+          new_row->row_id = row_id;
+          new_row->created_tx_id = rec.tx_id;
+          new_row->expired_tx_id = UINT64_MAX;
+          new_row->col_count = static_cast<uint16_t>(tbl.columns.size());
+          new_row->trackCellsAllocation(tbl.columns.size());
+          auto id_it = tbl.col_map.find("id");
+          if (id_it != tbl.col_map.end() && id_it->second != tag_col_idx) {
+            size_t id_idx = id_it->second;
+            new_row->cells[id_idx].allocate(1);
+            bool is_new = false;
+            PooledValue *pv = tbl.pools[id_idx]->intern(
+                static_cast<int64_t>(row_id), row_id, is_new);
+            new_row->cells[id_idx].pushSlot(pv, 0);
+            new_row->cells[id_idx].state = CELL_POPULATED;
+          }
+          Cell &tcell = new_row->cells[tag_col_idx];
+          if (n == 0) {
+            tcell.state = CELL_EMPTY_LIST;
+          } else {
+            tcell.allocate(static_cast<uint16_t>(n));
+            for (uint32_t i = 0; i < n; ++i) {
+              Value val;
+              uint64_t meta = 0;
+              if (!WalCodec::getVal(rec.payload, p, val) ||
+                  !WalCodec::getU64(rec.payload, p, meta)) {
+                releaseRowCells(tbl, *new_row);
+                return;
+              }
+              bool is_new = false;
+              PooledValue *pv =
+                  tbl.pools[tag_col_idx]->intern(val, row_id, is_new);
+              tcell.pushSlot(pv, meta);
+            }
+            tcell.state = CELL_POPULATED;
+          }
+          std::unique_lock<std::shared_mutex> rvl(tbl.rows_vec_mtx);
+          if (row_id >= tbl.rows.size())
+            tbl.rows.resize(row_id + 1);
+          prepareRowOverwrite(tbl, row_id);
+          tbl.rows[row_id] = std::move(new_row);
+        } else if (rec.op_type == WAL_OP_APPEND_TAG) {
+          std::string tbl_name, col_name;
+          uint32_t row_id = 0;
+          Value val;
+          uint64_t meta = 0;
+          if (!WalCodec::getStr(rec.payload, p, tbl_name) ||
+              !WalCodec::getStr(rec.payload, p, col_name) ||
+              !WalCodec::getU32(rec.payload, p, row_id) ||
+              !WalCodec::getVal(rec.payload, p, val) ||
+              !WalCodec::getU64(rec.payload, p, meta))
+            return;
+          std::string err;
+          appendValueFast(tbl_name, col_name, row_id, val, meta, err);
+        } else if (rec.op_type == WAL_OP_REMOVE_TAG) {
+          std::string tbl_name, col_name;
+          uint32_t row_id = 0;
+          Value val;
+          if (!WalCodec::getStr(rec.payload, p, tbl_name) ||
+              !WalCodec::getStr(rec.payload, p, col_name) ||
+              !WalCodec::getU32(rec.payload, p, row_id) ||
+              !WalCodec::getVal(rec.payload, p, val))
+            return;
+          std::string err;
+          removeValueFast(tbl_name, col_name, row_id, val, err);
+        } else if (rec.op_type == WAL_OP_SET_VALUE) {
+          std::string tbl_name, col_name;
+          uint32_t row_id = 0;
+          uint8_t is_null = 0;
+          Value val;
+          if (!WalCodec::getStr(rec.payload, p, tbl_name) ||
+              !WalCodec::getStr(rec.payload, p, col_name) ||
+              !WalCodec::getU32(rec.payload, p, row_id) ||
+              !WalCodec::getU8(rec.payload, p, is_null))
+            return;
+          if (!is_null && !WalCodec::getVal(rec.payload, p, val))
+            return;
+          std::shared_lock<std::shared_mutex> lock(catalog_mtx);
+          auto tit = catalog.find(tbl_name);
+          if (tit == catalog.end())
+            return;
+          Table &tbl = *tit->second;
+          auto cit = tbl.col_map.find(col_name);
+          if (cit == tbl.col_map.end())
+            return;
+          size_t col_idx = cit->second;
+          std::shared_lock<std::shared_mutex> rvl(tbl.rows_vec_mtx);
+          if (row_id >= tbl.rows.size() || !tbl.rows[row_id] ||
+              tbl.rows[row_id]->is_deleted)
+            return;
+          Cell &cell = tbl.rows[row_id]->cells[col_idx];
+          for (uint16_t i = 0; i < cell.count; ++i) {
+            tbl.pools[col_idx]->release(cell.targetAt(i), row_id);
+          }
+          cell.count = 0;
+          if (is_null) {
+            cell.state = CELL_NULL;
+          } else {
+            bool is_new = false;
+            PooledValue *pv = tbl.pools[col_idx]->intern(val, row_id, is_new);
+            cell.pushSlot(pv, 0);
+            cell.state = CELL_POPULATED;
+          }
+        } else if (rec.op_type == WAL_OP_DELETE_ROW) {
+          std::string tbl_name;
+          uint32_t row_id = 0;
+          if (!WalCodec::getStr(rec.payload, p, tbl_name) ||
+              !WalCodec::getU32(rec.payload, p, row_id))
+            return;
+          std::shared_lock<std::shared_mutex> lock(catalog_mtx);
+          auto tit = catalog.find(tbl_name);
+          if (tit == catalog.end())
+            return;
+          Table &tbl = *tit->second;
+          std::shared_lock<std::shared_mutex> rvl(tbl.rows_vec_mtx);
+          if (row_id >= tbl.rows.size() || !tbl.rows[row_id] ||
+              tbl.rows[row_id]->is_deleted)
+            return;
+          Row &r = *tbl.rows[row_id];
+          for (size_t c = 0; c < tbl.columns.size(); ++c) {
+            Cell &cell = r.cells[c];
+            for (uint16_t i = 0; i < cell.count; ++i) {
+              if (cell.targetAt(i)) {
+                tbl.pools[c]->release(cell.targetAt(i), row_id);
+              }
+            }
+            cell.freeStorage();
+          }
+          r.is_deleted = true;
+          r.expired_tx_id = rec.tx_id;
+          tbl.free_row_slots.push_back(row_id);
+        }
+      };
+
       bool in_tx = false;
-      std::vector<std::string> pending_tx_sql;
+      std::vector<WalRecord> pending_tx_recs;
       for (const auto &rec : replay_frames) {
         if (rec.op_type == WAL_OP_BEGIN_TX) {
           in_tx = true;
-          pending_tx_sql.clear();
+          pending_tx_recs.clear();
         } else if (rec.op_type == WAL_OP_COMMIT_TX) {
-          for (const auto &s : pending_tx_sql) {
-            executeBatch(s);
+          for (const auto &prec : pending_tx_recs) {
+            applyBinaryWalRecord(prec);
           }
-          pending_tx_sql.clear();
+          pending_tx_recs.clear();
           in_tx = false;
         } else if (rec.op_type == WAL_OP_ROLLBACK_TX) {
-          pending_tx_sql.clear();
+          pending_tx_recs.clear();
           in_tx = false;
-        } else if (rec.op_type == WAL_OP_SQL) {
+        } else {
           if (in_tx) {
-            pending_tx_sql.push_back(rec.payload);
+            pending_tx_recs.push_back(rec);
           } else {
-            executeBatch(rec.payload);
+            applyBinaryWalRecord(rec);
           }
         }
       }
-      wal.setSuppressAppend(false);
       replaying_wal = false;
     }
 
@@ -3935,6 +4749,152 @@ public:
   }
 
   // JSON Serialization for Web UI
+
+  bool verifyInvariants(std::string &err_out,
+                        std::string *summary_out = nullptr) const {
+    std::shared_lock<std::shared_mutex> lock(catalog_mtx);
+    size_t total_tables = 0;
+    size_t total_pooled = 0;
+    size_t total_refs = 0;
+
+    for (const auto &pair : catalog) {
+      total_tables++;
+      const Table &t = *pair.second;
+      size_t ncols = t.columns.size();
+
+      struct PoolCheck {
+        std::unordered_map<const PooledValue *, size_t> expected_refs;
+        std::unordered_map<const PooledValue *, std::vector<uint32_t>>
+            expected_rids;
+        std::unordered_map<const PooledValue *, uint32_t> actual_ref_cnt;
+        std::unordered_map<const PooledValue *, std::vector<uint32_t>>
+            actual_rids;
+      };
+      std::vector<PoolCheck> pchecks(ncols);
+
+      for (size_t c = 0; c < ncols; ++c) {
+        t.pools[c]->forEachValue([&](PooledValue *pv) {
+          total_pooled++;
+          uint32_t rc = pv->ref_count.load(std::memory_order_relaxed);
+          if (rc == 0) {
+            err_out = "verify failed: zero ref_count PooledValue in " + t.name +
+                      "." + t.columns[c].name;
+            return;
+          }
+          for (size_t k = 1; k < pv->row_ids.size(); ++k) {
+            if (pv->row_ids[k] <= pv->row_ids[k - 1]) {
+              err_out = "verify failed: unsorted or duplicate row_id in " +
+                        t.name + "." + t.columns[c].name;
+              return;
+            }
+          }
+          pchecks[c].actual_ref_cnt[pv] = rc;
+          pchecks[c].actual_rids[pv] = pv->row_ids;
+          pchecks[c].expected_refs[pv] = 0;
+        });
+        if (!err_out.empty())
+          return false;
+      }
+
+      std::shared_lock<std::shared_mutex> rvl(t.rows_vec_mtx);
+      for (size_t r_idx = 0; r_idx < t.rows.size(); ++r_idx) {
+        std::shared_lock<std::shared_mutex> rsl(
+            t.row_stripes[r_idx & (Table::NUM_ROW_STRIPES - 1)]);
+        const auto &r = t.rows[r_idx];
+        if (!r || r->is_deleted)
+          continue;
+        if (r->row_id != r_idx || r->cells.size() != ncols) {
+          err_out = "verify failed: corrupt row metadata at " + t.name +
+                    " row_id=" + std::to_string(r_idx);
+          return false;
+        }
+        for (size_t c = 0; c < ncols; ++c) {
+          const Cell &cell = r->cells[c];
+          for (uint16_t i = 0; i < cell.count; ++i) {
+            const PooledValue *pv = cell.targetAt(i);
+            if (!pv || pchecks[c].actual_ref_cnt.find(pv) ==
+                           pchecks[c].actual_ref_cnt.end()) {
+              err_out = "verify failed: dangling/unknown PooledValue* in " +
+                        t.name + "." + t.columns[c].name +
+                        " row_id=" + std::to_string(r_idx);
+              return false;
+            }
+            total_refs++;
+            pchecks[c].expected_refs[pv]++;
+            auto &er = pchecks[c].expected_rids[pv];
+            if (er.empty() || er.back() != r->row_id) {
+              er.push_back(r->row_id);
+            }
+          }
+        }
+      }
+
+      for (size_t c = 0; c < ncols; ++c) {
+        for (const auto &kv : pchecks[c].actual_ref_cnt) {
+          const PooledValue *pv = kv.first;
+          uint32_t actual_rc = kv.second;
+          size_t exp_rc = pchecks[c].expected_refs[pv];
+          if (actual_rc != exp_rc) {
+            err_out = "verify failed: ref_count mismatch in " + t.name + "." +
+                      t.columns[c].name +
+                      " (actual=" + std::to_string(actual_rc) +
+                      ", expected=" + std::to_string(exp_rc) + ")";
+            return false;
+          }
+          const auto &act_rids = pchecks[c].actual_rids[pv];
+          const auto &exp_rids = pchecks[c].expected_rids[pv];
+          if (act_rids != exp_rids) {
+            err_out = "verify failed: posting list mismatch in " + t.name +
+                      "." + t.columns[c].name +
+                      " (actual_len=" + std::to_string(act_rids.size()) +
+                      ", expected_len=" + std::to_string(exp_rids.size()) + ")";
+            return false;
+          }
+        }
+      }
+    }
+
+    if (summary_out) {
+      *summary_out = "OK: verified " + std::to_string(total_tables) +
+                     " tables, " + std::to_string(total_pooled) +
+                     " pooled values, " + std::to_string(total_refs) +
+                     " cell references";
+    }
+    return true;
+  }
+
+  std::string generateQueryJson(const QueryResult &qres) {
+    std::ostringstream ss;
+    ss << "{\n";
+    ss << "  \"ok\": " << (qres.ok ? "true" : "false") << ",\n";
+    ss << "  \"error\": \"" << escapeJson(qres.error) << "\",\n";
+    ss << "  \"active_tx_id\": " << active_tx.tx_id << ",\n";
+    ss << "  \"output_mode\": \"" << current_mode << "\",\n";
+    ss << "  \"formatted_output\": \"" << escapeJson(qres.formatted_output)
+       << "\",\n";
+    ss << "  \"is_select\": " << (qres.is_select ? "true" : "false") << ",\n";
+    ss << "  \"rows_affected\": " << qres.rows_affected << ",\n";
+    ss << "  \"matched_row_ids\": [";
+    for (size_t i = 0; i < qres.matched_row_ids.size(); ++i) {
+      ss << qres.matched_row_ids[i]
+         << (i + 1 < qres.matched_row_ids.size() ? "," : "");
+    }
+    ss << "],\n";
+    ss << "  \"metrics\": {\n";
+    ss << "    \"allocated_heap_bytes\": " << tracker.allocated_bytes.load()
+       << ",\n";
+    ss << "    \"wal_lsn\": " << wal.getLsn() << ",\n";
+    ss << "    \"wal_frames_count\": " << wal.getFrameCount() << "\n";
+    ss << "  },\n";
+    ss << "  \"logs\": [\n";
+    for (size_t i = 0; i < qres.logs.size(); ++i) {
+      ss << "    \"" << escapeJson(qres.logs[i]) << "\""
+         << (i + 1 < qres.logs.size() ? "," : "") << "\n";
+    }
+    ss << "  ]\n";
+    ss << "}\n";
+    return ss.str();
+  }
 
   std::string generateCatalogJson(const QueryResult &qres) {
     std::shared_lock<std::shared_mutex> lock(catalog_mtx);
@@ -3975,10 +4935,9 @@ public:
     ss << "  \"metrics\": {\n";
     ss << "    \"sizeof_Cell\": " << sizeof(Cell) << ",\n";
     ss << "    \"sizeof_PooledValue\": " << sizeof(PooledValue) << ",\n";
-    ss << "    \"allocated_heap_bytes\": "
-       << tracker.allocated_bytes.load() << ",\n";
-    ss << "    \"max_quota_bytes\": " << tracker.max_quota_bytes
+    ss << "    \"allocated_heap_bytes\": " << tracker.allocated_bytes.load()
        << ",\n";
+    ss << "    \"max_quota_bytes\": " << tracker.max_quota_bytes << ",\n";
     ss << "    \"active_tables_count\": " << catalog.size() << ",\n";
     ss << "    \"total_cells_count\": " << total_cells << ",\n";
     ss << "    \"total_pooled_values\": " << total_pooled_values << ",\n";
@@ -4137,6 +5096,10 @@ public:
     return tracker.allocated_bytes.load(std::memory_order_relaxed);
   }
 
+  void setMaxMemory(size_t bytes) { tracker.setMaxQuota(bytes); }
+
+  size_t getMaxMemory() const { return tracker.getMaxQuota(); }
+
   size_t poolUniqueCount(const std::string &tbl_name,
                          const std::string &col_name) {
     std::shared_lock<std::shared_mutex> lock(catalog_mtx);
@@ -4179,7 +5142,8 @@ public:
     Table &tbl = *tit->second;
     auto cit = tbl.col_map.find(col_name);
     if (cit == tbl.col_map.end()) {
-      err_out = "column '" + col_name + "' does not exist in '" + tbl_name + "'";
+      err_out =
+          "column '" + col_name + "' does not exist in '" + tbl_name + "'";
       return false;
     }
     size_t tag_col_idx = cit->second;
@@ -4194,7 +5158,7 @@ public:
     new_row->created_tx_id = tx_id;
     new_row->expired_tx_id = UINT64_MAX;
     new_row->col_count = static_cast<uint16_t>(tbl.columns.size());
-    new_row->cells.resize(tbl.columns.size());
+    new_row->trackCellsAllocation(tbl.columns.size());
 
     // Pre-validate intra-cell duplicates before locking/interning
     if (n > 0) {
@@ -4202,14 +5166,21 @@ public:
       seen.reserve(n);
       for (size_t i = 0; i < n; ++i) {
         if (!seen.insert(tags[i]).second) {
-          err_out = "duplicate value in multivalued cell: " +
-                    std::to_string(tags[i]);
+          err_out =
+              "duplicate value in multivalued cell: " + std::to_string(tags[i]);
           return false;
         }
       }
     }
 
-    // Acquire RowStripeLock (after ensuring tbl.rows capacity under rows_vec_mtx)
+    if (!MemoryTracker::checkQuota(sizeof(Row) +
+                                   tbl.columns.size() * sizeof(Cell))) {
+      throw MemoryQuotaException(
+          "CDB_ERR_NOMEM: memory limit exceeded allocating row");
+    }
+
+    // Acquire RowStripeLock (after ensuring tbl.rows capacity under
+    // rows_vec_mtx)
     {
       std::unique_lock<std::shared_mutex> rvl(tbl.rows_vec_mtx);
       if (row_id >= tbl.rows.size()) {
@@ -4220,39 +5191,78 @@ public:
     std::unique_lock<std::shared_mutex> rsl(
         tbl.row_stripes[row_id & (Table::NUM_ROW_STRIPES - 1)]);
 
-    // Populate `id` column if present and different from `tag_col_idx`
-    auto id_it = tbl.col_map.find("id");
-    if (id_it != tbl.col_map.end() && id_it->second != tag_col_idx) {
-      size_t id_idx = id_it->second;
-      Value id_val = static_cast<int64_t>(row_id);
-      if (tbl.columns[id_idx].is_primary_key || tbl.columns[id_idx].is_unique) {
-        if (tbl.pools[id_idx]->hasRowIds(id_val)) {
-          err_out = "duplicate primary/unique key id=" + std::to_string(row_id);
-          return false;
+    try {
+      // Populate `id` column if present and different from `tag_col_idx`
+      auto id_it = tbl.col_map.find("id");
+      if (id_it != tbl.col_map.end() && id_it->second != tag_col_idx) {
+        size_t id_idx = id_it->second;
+        Value id_val = static_cast<int64_t>(row_id);
+        if (tbl.columns[id_idx].is_primary_key ||
+            tbl.columns[id_idx].is_unique) {
+          if (tbl.pools[id_idx]->hasRowIds(id_val)) {
+            err_out =
+                "duplicate primary/unique key id=" + std::to_string(row_id);
+            return false;
+          }
         }
-      }
-      new_row->cells[id_idx].allocate(1);
-      bool is_new = false;
-      PooledValue *pv = tbl.pools[id_idx]->intern(id_val, row_id, is_new);
-      new_row->cells[id_idx].pushSlot(pv, 0);
-      new_row->cells[id_idx].state = CELL_POPULATED;
-    }
-
-    Cell &tcell = new_row->cells[tag_col_idx];
-    if (n == 0) {
-      tcell.state = CELL_EMPTY_LIST;
-    } else {
-      tcell.allocate(static_cast<uint16_t>(n));
-      for (size_t i = 0; i < n; ++i) {
+        new_row->cells[id_idx].allocate(1);
         bool is_new = false;
-        PooledValue *pv = tbl.pools[tag_col_idx]->intern(
-            static_cast<int64_t>(tags[i]), row_id, is_new);
-        tcell.pushSlot(pv, metas ? metas[i] : 0);
+        PooledValue *pv = tbl.pools[id_idx]->intern(id_val, row_id, is_new);
+        new_row->cells[id_idx].pushSlot(pv, 0);
+        new_row->cells[id_idx].state = CELL_POPULATED;
       }
-      tcell.state = CELL_POPULATED;
+
+      Cell &tcell = new_row->cells[tag_col_idx];
+      if (n == 0) {
+        tcell.state = CELL_EMPTY_LIST;
+      } else {
+        tcell.allocate(static_cast<uint16_t>(n));
+        for (size_t i = 0; i < n; ++i) {
+          bool is_new = false;
+          PooledValue *pv = tbl.pools[tag_col_idx]->intern(
+              static_cast<int64_t>(tags[i]), row_id, is_new);
+          tcell.pushSlot(pv, metas ? metas[i] : 0);
+        }
+        tcell.state = CELL_POPULATED;
+      }
+    } catch (const MemoryQuotaException &) {
+      for (size_t c = 0; c < tbl.columns.size(); ++c) {
+        Cell &cell = new_row->cells[c];
+        for (uint16_t i = 0; i < cell.count; ++i) {
+          if (cell.targetAt(i)) {
+            tbl.pools[c]->release(cell.targetAt(i), row_id);
+          }
+        }
+        cell.freeStorage();
+      }
+      throw;
     }
 
+    if (tbl.rows[row_id] && !tbl.rows[row_id]->is_deleted) {
+      Row &old_r = *tbl.rows[row_id];
+      for (size_t c = 0; c < tbl.columns.size() && c < old_r.cells.size(); ++c) {
+        Cell &cell = old_r.cells[c];
+        for (uint16_t i = 0; i < cell.count; ++i) {
+          if (cell.targetAt(i)) {
+            tbl.pools[c]->release(cell.targetAt(i), row_id);
+          }
+        }
+        cell.freeStorage();
+      }
+    }
     tbl.rows[row_id] = std::move(new_row);
+    if (!replaying_wal && active_tx.active) {
+      std::string bpay;
+      WalCodec::putStr(bpay, tbl_name);
+      WalCodec::putStr(bpay, col_name);
+      WalCodec::putU32(bpay, row_id);
+      WalCodec::putU32(bpay, static_cast<uint32_t>(n));
+      for (size_t i = 0; i < n; ++i) {
+        WalCodec::putVal(bpay, Value(std::in_place_type<int64_t>, tags[i]));
+        WalCodec::putU64(bpay, metas ? metas[i] : 0);
+      }
+      wal.appendFrame(WAL_OP_INSERT_TAGS, active_tx.tx_id, bpay);
+    }
     return true;
   }
 
@@ -4269,7 +5279,8 @@ public:
     Table &tbl = *tit->second;
     auto cit = tbl.col_map.find(col_name);
     if (cit == tbl.col_map.end()) {
-      err_out = "column '" + col_name + "' does not exist in '" + tbl_name + "'";
+      err_out =
+          "column '" + col_name + "' does not exist in '" + tbl_name + "'";
       return false;
     }
     size_t col_idx = cit->second;
@@ -4287,10 +5298,20 @@ public:
       err_out = "duplicate value in multivalued cell: " + std::to_string(tag);
       return false;
     }
+    cell.ensureCanPush();
     bool is_new = false;
     PooledValue *pv = tbl.pools[col_idx]->intern(val, row_id, is_new);
     cell.pushSlot(pv, meta);
     cell.state = CELL_POPULATED;
+    if (!replaying_wal && active_tx.active) {
+      std::string bpay;
+      WalCodec::putStr(bpay, tbl_name);
+      WalCodec::putStr(bpay, col_name);
+      WalCodec::putU32(bpay, row_id);
+      WalCodec::putVal(bpay, val);
+      WalCodec::putU64(bpay, meta);
+      wal.appendFrame(WAL_OP_APPEND_TAG, active_tx.tx_id, bpay);
+    }
     return true;
   }
 
@@ -4306,7 +5327,8 @@ public:
     Table &tbl = *tit->second;
     auto cit = tbl.col_map.find(col_name);
     if (cit == tbl.col_map.end()) {
-      err_out = "column '" + col_name + "' does not exist in '" + tbl_name + "'";
+      err_out =
+          "column '" + col_name + "' does not exist in '" + tbl_name + "'";
       return false;
     }
     size_t col_idx = cit->second;
@@ -4328,6 +5350,14 @@ public:
           cell.state = CELL_EMPTY_LIST;
         }
         tbl.pools[col_idx]->release(old_pv, row_id);
+        if (!replaying_wal && active_tx.active) {
+          std::string bpay;
+          WalCodec::putStr(bpay, tbl_name);
+          WalCodec::putStr(bpay, col_name);
+          WalCodec::putU32(bpay, row_id);
+          WalCodec::putVal(bpay, val);
+          wal.appendFrame(WAL_OP_REMOVE_TAG, active_tx.tx_id, bpay);
+        }
         return true;
       }
     }
@@ -4339,8 +5369,7 @@ public:
   std::vector<uint32_t> intersectTagsFast(const std::string &tbl_name,
                                           const std::string &col_name,
                                           const int64_t *tags, size_t n,
-                                          bool &ok_out,
-                                          std::string &err_out) {
+                                          bool &ok_out, std::string &err_out) {
     std::shared_lock<std::shared_mutex> lock(catalog_mtx);
     ok_out = true;
     if (n == 0)
@@ -4355,7 +5384,8 @@ public:
     auto cit = tbl.col_map.find(col_name);
     if (cit == tbl.col_map.end()) {
       ok_out = false;
-      err_out = "column '" + col_name + "' does not exist in '" + tbl_name + "'";
+      err_out =
+          "column '" + col_name + "' does not exist in '" + tbl_name + "'";
       return {};
     }
     std::vector<Value> vals;
@@ -4381,7 +5411,8 @@ public:
     Table &tbl = *tit->second;
     auto cit = tbl.col_map.find(col_name);
     if (cit == tbl.col_map.end()) {
-      err_out = "column '" + col_name + "' does not exist in '" + tbl_name + "'";
+      err_out =
+          "column '" + col_name + "' does not exist in '" + tbl_name + "'";
       return false;
     }
     size_t tag_col_idx = cit->second;
@@ -4396,7 +5427,7 @@ public:
     new_row->created_tx_id = tx_id;
     new_row->expired_tx_id = UINT64_MAX;
     new_row->col_count = static_cast<uint16_t>(tbl.columns.size());
-    new_row->cells.resize(tbl.columns.size());
+    new_row->trackCellsAllocation(tbl.columns.size());
 
     if (n > 0) {
       std::unordered_set<std::string> seen;
@@ -4409,6 +5440,12 @@ public:
       }
     }
 
+    if (!MemoryTracker::checkQuota(sizeof(Row) +
+                                   tbl.columns.size() * sizeof(Cell))) {
+      throw MemoryQuotaException(
+          "CDB_ERR_NOMEM: memory limit exceeded allocating row");
+    }
+
     {
       std::unique_lock<std::shared_mutex> rvl(tbl.rows_vec_mtx);
       if (row_id >= tbl.rows.size()) {
@@ -4419,38 +5456,77 @@ public:
     std::unique_lock<std::shared_mutex> rsl(
         tbl.row_stripes[row_id & (Table::NUM_ROW_STRIPES - 1)]);
 
-    auto id_it = tbl.col_map.find("id");
-    if (id_it != tbl.col_map.end() && id_it->second != tag_col_idx) {
-      size_t id_idx = id_it->second;
-      Value id_val = static_cast<int64_t>(row_id);
-      if (tbl.columns[id_idx].is_primary_key || tbl.columns[id_idx].is_unique) {
-        if (tbl.pools[id_idx]->hasRowIds(id_val)) {
-          err_out = "duplicate primary/unique key id=" + std::to_string(row_id);
-          return false;
+    try {
+      auto id_it = tbl.col_map.find("id");
+      if (id_it != tbl.col_map.end() && id_it->second != tag_col_idx) {
+        size_t id_idx = id_it->second;
+        Value id_val = static_cast<int64_t>(row_id);
+        if (tbl.columns[id_idx].is_primary_key ||
+            tbl.columns[id_idx].is_unique) {
+          if (tbl.pools[id_idx]->hasRowIds(id_val)) {
+            err_out =
+                "duplicate primary/unique key id=" + std::to_string(row_id);
+            return false;
+          }
         }
-      }
-      new_row->cells[id_idx].allocate(1);
-      bool is_new = false;
-      PooledValue *pv = tbl.pools[id_idx]->intern(id_val, row_id, is_new);
-      new_row->cells[id_idx].pushSlot(pv, 0);
-      new_row->cells[id_idx].state = CELL_POPULATED;
-    }
-
-    Cell &tcell = new_row->cells[tag_col_idx];
-    if (n == 0) {
-      tcell.state = CELL_EMPTY_LIST;
-    } else {
-      tcell.allocate(static_cast<uint16_t>(n));
-      for (size_t i = 0; i < n; ++i) {
+        new_row->cells[id_idx].allocate(1);
         bool is_new = false;
-        PooledValue *pv = tbl.pools[tag_col_idx]->intern(
-            std::string(tags[i]), row_id, is_new);
-        tcell.pushSlot(pv, metas ? metas[i] : 0);
+        PooledValue *pv = tbl.pools[id_idx]->intern(id_val, row_id, is_new);
+        new_row->cells[id_idx].pushSlot(pv, 0);
+        new_row->cells[id_idx].state = CELL_POPULATED;
       }
-      tcell.state = CELL_POPULATED;
+
+      Cell &tcell = new_row->cells[tag_col_idx];
+      if (n == 0) {
+        tcell.state = CELL_EMPTY_LIST;
+      } else {
+        tcell.allocate(static_cast<uint16_t>(n));
+        for (size_t i = 0; i < n; ++i) {
+          bool is_new = false;
+          PooledValue *pv = tbl.pools[tag_col_idx]->intern(std::string(tags[i]),
+                                                           row_id, is_new);
+          tcell.pushSlot(pv, metas ? metas[i] : 0);
+        }
+        tcell.state = CELL_POPULATED;
+      }
+    } catch (const MemoryQuotaException &) {
+      for (size_t c = 0; c < tbl.columns.size(); ++c) {
+        Cell &cell = new_row->cells[c];
+        for (uint16_t i = 0; i < cell.count; ++i) {
+          if (cell.targetAt(i)) {
+            tbl.pools[c]->release(cell.targetAt(i), row_id);
+          }
+        }
+        cell.freeStorage();
+      }
+      throw;
     }
 
+    if (tbl.rows[row_id] && !tbl.rows[row_id]->is_deleted) {
+      Row &old_r = *tbl.rows[row_id];
+      for (size_t c = 0; c < tbl.columns.size() && c < old_r.cells.size(); ++c) {
+        Cell &cell = old_r.cells[c];
+        for (uint16_t i = 0; i < cell.count; ++i) {
+          if (cell.targetAt(i)) {
+            tbl.pools[c]->release(cell.targetAt(i), row_id);
+          }
+        }
+        cell.freeStorage();
+      }
+    }
     tbl.rows[row_id] = std::move(new_row);
+    if (!replaying_wal && active_tx.active) {
+      std::string bpay;
+      WalCodec::putStr(bpay, tbl_name);
+      WalCodec::putStr(bpay, col_name);
+      WalCodec::putU32(bpay, row_id);
+      WalCodec::putU32(bpay, static_cast<uint32_t>(n));
+      for (size_t i = 0; i < n; ++i) {
+        WalCodec::putVal(bpay, Value(std::in_place_type<std::string>, tags[i]));
+        WalCodec::putU64(bpay, metas ? metas[i] : 0);
+      }
+      wal.appendFrame(WAL_OP_INSERT_TAGS, active_tx.tx_id, bpay);
+    }
     return true;
   }
 
@@ -4467,7 +5543,8 @@ public:
     Table &tbl = *tit->second;
     auto cit = tbl.col_map.find(col_name);
     if (cit == tbl.col_map.end()) {
-      err_out = "column '" + col_name + "' does not exist in '" + tbl_name + "'";
+      err_out =
+          "column '" + col_name + "' does not exist in '" + tbl_name + "'";
       return false;
     }
     size_t col_idx = cit->second;
@@ -4484,10 +5561,20 @@ public:
       err_out = "duplicate value in multivalued cell: " + valueToString(val);
       return false;
     }
+    cell.ensureCanPush();
     bool is_new = false;
     PooledValue *pv = tbl.pools[col_idx]->intern(val, row_id, is_new);
     cell.pushSlot(pv, meta);
     cell.state = CELL_POPULATED;
+    if (!replaying_wal && active_tx.active) {
+      std::string bpay;
+      WalCodec::putStr(bpay, tbl_name);
+      WalCodec::putStr(bpay, col_name);
+      WalCodec::putU32(bpay, row_id);
+      WalCodec::putVal(bpay, val);
+      WalCodec::putU64(bpay, meta);
+      wal.appendFrame(WAL_OP_APPEND_TAG, active_tx.tx_id, bpay);
+    }
     return true;
   }
 
@@ -4504,7 +5591,8 @@ public:
     Table &tbl = *tit->second;
     auto cit = tbl.col_map.find(col_name);
     if (cit == tbl.col_map.end()) {
-      err_out = "column '" + col_name + "' does not exist in '" + tbl_name + "'";
+      err_out =
+          "column '" + col_name + "' does not exist in '" + tbl_name + "'";
       return false;
     }
     size_t col_idx = cit->second;
@@ -4525,6 +5613,14 @@ public:
           cell.state = CELL_EMPTY_LIST;
         }
         tbl.pools[col_idx]->release(old_pv, row_id);
+        if (!replaying_wal && active_tx.active) {
+          std::string bpay;
+          WalCodec::putStr(bpay, tbl_name);
+          WalCodec::putStr(bpay, col_name);
+          WalCodec::putU32(bpay, row_id);
+          WalCodec::putVal(bpay, val);
+          wal.appendFrame(WAL_OP_REMOVE_TAG, active_tx.tx_id, bpay);
+        }
         return true;
       }
     }
@@ -4552,7 +5648,8 @@ public:
     auto cit = tbl.col_map.find(col_name);
     if (cit == tbl.col_map.end()) {
       ok_out = false;
-      err_out = "column '" + col_name + "' does not exist in '" + tbl_name + "'";
+      err_out =
+          "column '" + col_name + "' does not exist in '" + tbl_name + "'";
       return {};
     }
     std::vector<Value> vals;
@@ -4684,9 +5781,12 @@ int cdb_insert_tags_meta(cdb_t *db, const char *table, const char *col,
       return -1;
     }
     return 0;
+  } catch (const MemoryQuotaException &ex) {
+    db->setError(ex.what());
+    return CDB_ERR_NOMEM;
   } catch (const std::exception &ex) {
     db->setError(ex.what());
-    return -1;
+    return CDB_ERR;
   }
 }
 
@@ -4710,9 +5810,12 @@ int cdb_append_tag_meta(cdb_t *db, const char *table, const char *col,
       return -1;
     }
     return 0;
+  } catch (const MemoryQuotaException &ex) {
+    db->setError(ex.what());
+    return CDB_ERR_NOMEM;
   } catch (const std::exception &ex) {
     db->setError(ex.what());
-    return -1;
+    return CDB_ERR;
   }
 }
 
@@ -4784,9 +5887,12 @@ int cdb_insert_str_tags_meta(cdb_t *db, const char *table, const char *col,
       return -1;
     }
     return 0;
+  } catch (const MemoryQuotaException &ex) {
+    db->setError(ex.what());
+    return CDB_ERR_NOMEM;
   } catch (const std::exception &ex) {
     db->setError(ex.what());
-    return -1;
+    return CDB_ERR;
   }
 }
 
@@ -4806,9 +5912,12 @@ int cdb_append_str_tag_meta(cdb_t *db, const char *table, const char *col,
       return -1;
     }
     return 0;
+  } catch (const MemoryQuotaException &ex) {
+    db->setError(ex.what());
+    return CDB_ERR_NOMEM;
   } catch (const std::exception &ex) {
     db->setError(ex.what());
-    return -1;
+    return CDB_ERR;
   }
 }
 
@@ -4881,9 +5990,33 @@ size_t cdb_pool_unique_count(const cdb_t *db, const char *table,
                              const char *col) {
   if (!db)
     return 0;
-  return const_cast<DbEngine &>(db->engine).poolUniqueCount(
-      table ? std::string(table) : std::string(),
-      col ? std::string(col) : std::string());
+  return const_cast<DbEngine &>(db->engine)
+      .poolUniqueCount(table ? std::string(table) : std::string(),
+                       col ? std::string(col) : std::string());
+}
+
+void cdb_set_max_memory(cdb_t *db, size_t max_bytes) {
+  if (!db)
+    return;
+  db->engine.setMaxMemory(max_bytes);
+}
+
+size_t cdb_get_max_memory(const cdb_t *db) {
+  if (!db)
+    return 0;
+  return db->engine.getMaxMemory();
+}
+
+int cdb_verify(cdb_t *db) {
+  if (!db)
+    return CDB_ERR;
+  db->clearError();
+  std::string err;
+  if (!db->engine.verifyInvariants(err, nullptr)) {
+    db->setError(err);
+    return CDB_ERR;
+  }
+  return CDB_OK;
 }
 
 const char *cdb_last_error(const cdb_t *db) {
@@ -4891,6 +6024,14 @@ const char *cdb_last_error(const cdb_t *db) {
   if (!cdb_handle::tl_has_error)
     return nullptr;
   return cdb_handle::tl_last_error.c_str();
+}
+
+char *cdb_query_json(cdb_t *db, const char *sql) {
+  if (!db)
+    return nullptr;
+  db->clearError();
+  QueryResult qres = db->engine.executeBatch(sql ? sql : "");
+  return dupString(db->engine.generateQueryJson(qres));
 }
 
 char *cdb_exec_json(cdb_t *db, const char *sql, const char *mode) {
@@ -4955,4 +6096,3 @@ char *cdb_reset_json(cdb_t *db, int reseed) {
 void cdb_free_string(char *str) { std::free(str); }
 
 } // extern "C"
-

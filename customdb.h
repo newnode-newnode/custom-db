@@ -8,6 +8,10 @@
 extern "C" {
 #endif
 
+#define CDB_OK 0
+#define CDB_ERR -1
+#define CDB_ERR_NOMEM -2
+
 /**
  * Opaque database instance handle.
  *
@@ -182,6 +186,28 @@ size_t cdb_pool_unique_count(const cdb_t *db, const char *table,
                              const char *col);
 
 /**
+ * Configure a memory limit in bytes for `db` (`0` = unlimited, default).
+ * When a slab, posting-list, cell-spill, or row allocation would exceed
+ * `max_bytes`, mutating operations fail atomically with `CDB_ERR_NOMEM` (-2)
+ * and record an error retrievable via `cdb_last_error(db)`.
+ */
+void cdb_set_max_memory(cdb_t *db, size_t max_bytes);
+
+/**
+ * Return the configured memory limit in bytes (`0` = unlimited).
+ */
+size_t cdb_get_max_memory(const cdb_t *db);
+
+/**
+ * Walk every live Cell -> PooledValue pointer across all tables and columns,
+ * verifying pointer validity, exact `PooledValue::ref_count` parity, and
+ * strictly ascending, duplicate-free `uint32_t` posting lists.
+ * Returns `CDB_OK` (0) if all invariants hold, or `CDB_ERR` (-1) with details
+ * in `cdb_last_error(db)`.
+ */
+int cdb_verify(cdb_t *db);
+
+/**
  * Return the last error message recorded on `db`, or NULL if the last
  * operation succeeded.
  *
@@ -198,6 +224,7 @@ const char *cdb_last_error(const cdb_t *db);
  * ------------------------------------------------------------------------- */
 
 char *cdb_exec_json(cdb_t *db, const char *sql, const char *mode);
+char *cdb_query_json(cdb_t *db, const char *sql);
 char *cdb_catalog_json(cdb_t *db, const char *log_msg);
 char *cdb_checkpoint_json(cdb_t *db);
 char *cdb_recover_json(cdb_t *db);

@@ -489,8 +489,8 @@ static void benchArea4FFI() {
       cdb_insert_tags(db, "fj", "tags", r, tags, 2);
     }
     std::vector<double> lat;
-    lat.reserve(500);
-    for (size_t i = 0; i < 500; ++i) {
+    lat.reserve(50);
+    for (size_t i = 0; i < 50; ++i) {
       auto t0 = std::chrono::steady_clock::now();
       char *j = cdb_exec_json(
           db, "SELECT * FROM fj WHERE tags CONTAINS 1 AND tags CONTAINS 5;",
@@ -501,8 +501,24 @@ static void benchArea4FFI() {
     }
     Stats s = computeStats(lat);
     std::cout << std::fixed << std::setprecision(2)
-              << "| JSON Bridge (`cdb_exec_json` + free) | 500 | " << s.mean
+              << "| JSON Bridge (`cdb_exec_json` + free) | 50 | " << s.mean
               << " | " << s.p50 << " | " << s.p99 << " | " << s.p999 << " |\n";
+
+    // 4. Lightweight Query-Only JSON (`cdb_query_json` + `cdb_free_string`)
+    std::vector<double> qlat;
+    qlat.reserve(5000);
+    for (size_t i = 0; i < 5000; ++i) {
+      auto t0 = std::chrono::steady_clock::now();
+      char *j = cdb_query_json(
+          db, "SELECT * FROM fj WHERE tags CONTAINS 1 AND tags CONTAINS 5;");
+      cdb_free_string(j);
+      auto t1 = std::chrono::steady_clock::now();
+      qlat.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count());
+    }
+    Stats qs = computeStats(qlat);
+    std::cout << std::fixed << std::setprecision(2)
+              << "| Query JSON (`cdb_query_json` + free) | 5000 | " << qs.mean
+              << " | " << qs.p50 << " | " << qs.p99 << " | " << qs.p999 << " |\n";
   }
 
   cdb_close(db);
@@ -513,6 +529,7 @@ struct ScaleMetrics {
   double rss_mb{0.0};
   double heap_mb{0.0};
   double ckpt_ms{0.0};
+  double ckpt_recover_ms{0.0};
   double recover_ms{0.0};
 };
 
@@ -566,17 +583,26 @@ static ScaleMetrics measureCustomDBScale(uint32_t n_rows) {
   auto ct1 = std::chrono::steady_clock::now();
   cdb_free_result(&ck);
   m.ckpt_ms = std::chrono::duration<double, std::milli>(ct1 - ct0).count();
-
-  // Add 500 post-checkpoint SQL WAL ops
-  for (uint32_t i = 0; i < 500; ++i) {
-    std::string sql = "INSERT INTO s VALUES (" + std::to_string(n_rows + i) +
-                      ", [1, 2, 3]);";
-    cdb_result_t ir = cdb_exec(db, sql.c_str());
-    cdb_free_result(&ir);
-  }
-
   m.rss_mb = getPeakRssMB();
   cdb_close(db);
+
+  {
+    auto crt0 = std::chrono::steady_clock::now();
+    cdb_t *db_ckpt = cdb_open(dir.c_str());
+    cdb_result_t crec = cdb_exec(db_ckpt, ".recover");
+    cdb_free_result(&crec);
+    auto crt1 = std::chrono::steady_clock::now();
+    m.ckpt_recover_ms =
+        std::chrono::duration<double, std::milli>(crt1 - crt0).count();
+
+    for (uint32_t i = 0; i < 500; ++i) {
+      std::string sql = "INSERT INTO s VALUES (" + std::to_string(n_rows + i) +
+                        ", [1, 2, 3]);";
+      cdb_result_t ir = cdb_exec(db_ckpt, sql.c_str());
+      cdb_free_result(&ir);
+    }
+    cdb_close(db_ckpt);
+  }
 
   auto rt0 = std::chrono::steady_clock::now();
   cdb_t *db2 = cdb_open(dir.c_str());
@@ -648,19 +674,20 @@ static ScaleMetrics measureSQLiteScale(uint32_t n_rows) {
 
 static void benchArea5Scale() {
   std::cout << "\n### 5. Memory Footprint, Checkpoints & Cold-Start Recovery (12 tags/row)\n";
-  std::cout << "| Engine & Scale | Peak VmRSS (MB) | Tracked Heap (MB) | .checkpoint (ms) | Cold .recover + 500 WAL (ms) |\n";
-  std::cout << "| :--- | ---: | ---: | ---: | ---: |\n";
+  std::cout << "| Engine & Scale | Peak VmRSS (MB) | Tracked Heap (MB) | .checkpoint (ms) | Ckpt-Only .recover (ms) | Ckpt + 500 WAL .recover (ms) |\n";
+  std::cout << "| :--- | ---: | ---: | ---: | ---: | ---: |\n";
 
   for (uint32_t n : {100000U, 500000U, 1000000U}) {
     ScaleMetrics cm = runIsolatedScale([&]() { return measureCustomDBScale(n); });
     std::cout << std::fixed << std::setprecision(2) << "| Custom DB (" << n
               << " rows) | " << cm.rss_mb << " | " << cm.heap_mb << " | "
-              << cm.ckpt_ms << " | " << cm.recover_ms << " |\n";
+              << cm.ckpt_ms << " | " << cm.ckpt_recover_ms << " | "
+              << cm.recover_ms << " |\n";
     if (n <= 500000U) {
       ScaleMetrics sm = runIsolatedScale([&]() { return measureSQLiteScale(n); });
       std::cout << std::fixed << std::setprecision(2) << "| SQLite3 WAL (" << n
-                << " rows) | " << sm.rss_mb << " | - | - | " << sm.recover_ms
-                << " |\n";
+                << " rows) | " << sm.rss_mb << " | - | - | - | "
+                << sm.recover_ms << " |\n";
     }
   }
 }
