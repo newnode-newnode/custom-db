@@ -34,11 +34,17 @@ jobs:
             ASAN_OPTIONS=detect_leaks=1 ./test_differential
             ASAN_OPTIONS=detect_leaks=1 ./test_recovery
             ASAN_OPTIONS=detect_leaks=1 ./test_phase1_durability
+            ASAN_OPTIONS=detect_leaks=1 ./test_phase2_perf
+            ASAN_OPTIONS=detect_leaks=1 ./test_phase3_resilience
+            ASAN_OPTIONS=detect_leaks=1 ./test_fuzz_smoke
           else
             ./test_c_abi
             ./test_differential
             ./test_recovery
             ./test_phase1_durability
+            ./test_phase2_perf
+            ./test_phase3_resilience
+            ./test_fuzz_smoke
           fi
 
       - name: Run ThreadSanitizer concurrency stress suite
@@ -57,3 +63,6 @@ jobs:
 
       - name: Run Python SDK tests
         run: python3 sdk/python/test_sdk.py
+
+      - name: Run Phase 4 HTTP hardening & PITR restore drill
+        run: python3 tests/test_phase4_ops.py

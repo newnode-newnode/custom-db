@@ -13,9 +13,108 @@
 #include <thread>
 #include <vector>
 
+#include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <unistd.h>
+
+struct ServerConfig {
+  int port{8080};
+  std::string bind_addr{"127.0.0.1"};
+  bool read_only{false};
+  std::string auth_token;
+  std::string data_dir;
+};
+
+static std::string toLowerAscii(std::string s) {
+  for (char &c : s) {
+    if (c >= 'A' && c <= 'Z')
+      c = static_cast<char>(c - 'A' + 'a');
+  }
+  return s;
+}
+
+static std::string toUpperAscii(std::string s) {
+  for (char &c : s) {
+    if (c >= 'a' && c <= 'z')
+      c = static_cast<char>(c - 'a' + 'A');
+  }
+  return s;
+}
+
+static std::string trimAscii(const std::string &s) {
+  size_t a = 0;
+  while (a < s.size() &&
+         (s[a] == ' ' || s[a] == '\t' || s[a] == '\r' || s[a] == '\n'))
+    a++;
+  size_t b = s.size();
+  while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' ||
+                   s[b - 1] == '\r' || s[b - 1] == '\n'))
+    b--;
+  return s.substr(a, b - a);
+}
+
+static bool isReadOnlySqlBatch(const std::string &sql) {
+  std::istringstream iss(sql);
+  std::string stmt;
+  while (std::getline(iss, stmt, ';')) {
+    std::string t = trimAscii(stmt);
+    if (t.empty())
+      continue;
+    std::istringstream wiss(t);
+    std::string first;
+    wiss >> first;
+    std::string u = toUpperAscii(first);
+    if (u == "SELECT" || u == ".TABLES" || u == ".SCHEMA" || u == ".STATS" ||
+        u == ".WAL" || u == ".INDEXES" || u == ".HELP" || u == ".CHECK" ||
+        u == ".MODE" || u == ".DUMP" || u == "EXPLAIN") {
+      continue;
+    }
+    return false;
+  }
+  return true;
+}
+
+static std::string extractHeaderValue(const std::string &headers_lower,
+                                      const std::string &headers_orig,
+                                      const std::string &key_lower) {
+  std::string needle = key_lower + ":";
+  size_t pos = headers_lower.find(needle);
+  while (pos != std::string::npos) {
+    if (pos == 0 || headers_lower[pos - 1] == '\n') {
+      size_t start = pos + needle.size();
+      while (start < headers_orig.size() &&
+             (headers_orig[start] == ' ' || headers_orig[start] == '\t'))
+        start++;
+      size_t end = headers_orig.find("\r\n", start);
+      if (end == std::string::npos)
+        end = headers_orig.find('\n', start);
+      if (end == std::string::npos)
+        end = headers_orig.size();
+      return trimAscii(headers_orig.substr(start, end - start));
+    }
+    pos = headers_lower.find(needle, pos + 1);
+  }
+  return "";
+}
+
+static bool isAuthorizedRequest(const std::string &headers_orig,
+                                const std::string &expected_token) {
+  if (expected_token.empty())
+    return true;
+  std::string headers_lower = toLowerAscii(headers_orig);
+  std::string auth =
+      extractHeaderValue(headers_lower, headers_orig, "authorization");
+  if (auth.size() > 7 && toLowerAscii(auth.substr(0, 7)) == "bearer ") {
+    if (trimAscii(auth.substr(7)) == expected_token)
+      return true;
+  }
+  std::string api_key =
+      extractHeaderValue(headers_lower, headers_orig, "x-api-key");
+  if (api_key == expected_token)
+    return true;
+  return false;
+}
 
 static void sendHttpResponse(int client_fd, int status_code,
                              const std::string &status_text,
@@ -30,7 +129,7 @@ static void sendHttpResponse(int client_fd, int status_code,
   oss << "Expires: 0\r\n";
   oss << "Access-Control-Allow-Origin: *\r\n";
   oss << "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n";
-  oss << "Access-Control-Allow-Headers: Content-Type, Accept\r\n";
+  oss << "Access-Control-Allow-Headers: Content-Type, Accept, Authorization, X-API-Key\r\n";
   oss << "Connection: close\r\n\r\n";
   oss << body;
   std::string resp = oss.str();
@@ -49,7 +148,7 @@ static void sendOptionsResponse(int client_fd) {
   oss << "HTTP/1.1 204 No Content\r\n";
   oss << "Access-Control-Allow-Origin: *\r\n";
   oss << "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n";
-  oss << "Access-Control-Allow-Headers: Content-Type, Accept\r\n";
+  oss << "Access-Control-Allow-Headers: Content-Type, Accept, Authorization, X-API-Key\r\n";
   oss << "Content-Length: 0\r\n";
   oss << "Connection: close\r\n\r\n";
   std::string resp = oss.str();
@@ -67,7 +166,8 @@ static bool readFileContents(const std::string &path, std::string &contents) {
   return true;
 }
 
-static void handleClientConnection(int client_fd, cdb_t *db) {
+static void handleClientConnection(int client_fd, cdb_t *db,
+                                   const ServerConfig &cfg) {
   std::vector<char> buffer(65536);
   std::string request_data;
   size_t content_length = 0;
@@ -139,6 +239,24 @@ static void handleClientConnection(int client_fd, cdb_t *db) {
     return;
   }
 
+  std::string raw_headers =
+      headers_complete ? request_data.substr(0, header_end_pos + 2)
+                       : request_data;
+  bool is_api_route =
+      (path == "/query" || path == "/api/query" || path == "/catalog" ||
+       path == "/data" || path == "/api/catalog" || path == "/checkpoint" ||
+       path == "/api/checkpoint" || path == "/crash_recovery" ||
+       path == "/api/crash_recovery" || path == "/reset" ||
+       path.rfind("/reset?", 0) == 0 || path == "/api/reset" ||
+       path.rfind("/api/reset?", 0) == 0);
+  if (is_api_route && !isAuthorizedRequest(raw_headers, cfg.auth_token)) {
+    sendHttpResponse(
+        client_fd, 401, "Unauthorized", "application/json",
+        "{\"ok\": false, \"error\": \"Unauthorized: missing or invalid API token\"}");
+    close(client_fd);
+    return;
+  }
+
   // Route: POST /query
   if (method == "POST" && (path == "/query" || path == "/api/query")) {
     std::string sql;
@@ -194,6 +312,14 @@ static void handleClientConnection(int client_fd, cdb_t *db) {
       }
     }
 
+    if (cfg.read_only && !isReadOnlySqlBatch(sql)) {
+      sendHttpResponse(
+          client_fd, 403, "Forbidden", "application/json",
+          "{\"ok\": false, \"error\": \"Forbidden: write operations are disabled in --read-only mode\"}");
+      close(client_fd);
+      return;
+    }
+
     char *resp_json = cdb_exec_json(
         db, sql.c_str(), req_mode.empty() ? nullptr : req_mode.c_str());
     sendHttpResponse(client_fd, 200, "OK", "application/json",
@@ -217,6 +343,13 @@ static void handleClientConnection(int client_fd, cdb_t *db) {
 
   // Route: POST /checkpoint
   if (method == "POST" && (path == "/checkpoint" || path == "/api/checkpoint")) {
+    if (cfg.read_only) {
+      sendHttpResponse(
+          client_fd, 403, "Forbidden", "application/json",
+          "{\"ok\": false, \"error\": \"Forbidden: checkpoint is disabled in --read-only mode\"}");
+      close(client_fd);
+      return;
+    }
     char *resp_json = cdb_checkpoint_json(db);
     sendHttpResponse(client_fd, 200, "OK", "application/json",
                      resp_json ? resp_json : "{}");
@@ -228,6 +361,13 @@ static void handleClientConnection(int client_fd, cdb_t *db) {
   // Route: POST /crash_recovery
   if (method == "POST" &&
       (path == "/crash_recovery" || path == "/api/crash_recovery")) {
+    if (cfg.read_only) {
+      sendHttpResponse(
+          client_fd, 403, "Forbidden", "application/json",
+          "{\"ok\": false, \"error\": \"Forbidden: crash_recovery is disabled in --read-only mode\"}");
+      close(client_fd);
+      return;
+    }
     char *resp_json = cdb_recover_json(db);
     sendHttpResponse(client_fd, 200, "OK", "application/json",
                      resp_json ? resp_json : "{}");
@@ -240,6 +380,13 @@ static void handleClientConnection(int client_fd, cdb_t *db) {
   if ((method == "POST" || method == "GET") &&
       (path == "/reset" || path.rfind("/reset?", 0) == 0 ||
        path == "/api/reset" || path.rfind("/api/reset?", 0) == 0)) {
+    if (cfg.read_only) {
+      sendHttpResponse(
+          client_fd, 403, "Forbidden", "application/json",
+          "{\"ok\": false, \"error\": \"Forbidden: reset is disabled in --read-only mode\"}");
+      close(client_fd);
+      return;
+    }
     int reseed = (path.find("clean=1") == std::string::npos) ? 1 : 0;
     char *resp_json = cdb_reset_json(db, reseed);
     sendHttpResponse(client_fd, 200, "OK", "application/json",
@@ -290,21 +437,44 @@ static void handleClientConnection(int client_fd, cdb_t *db) {
 }
 
 int main(int argc, char *argv[]) {
-  int port = 8080;
-  if (argc > 1) {
-    port = std::atoi(argv[1]);
-  } else if (const char *env_port = std::getenv("PORT")) {
+  ServerConfig cfg;
+  if (const char *env_port = std::getenv("PORT")) {
     int parsed = std::atoi(env_port);
     if (parsed > 0)
-      port = parsed;
+      cfg.port = parsed;
+  }
+  if (const char *env_tok = std::getenv("CDB_AUTH_TOKEN")) {
+    cfg.auth_token = env_tok;
+  }
+  if (const char *env_dir = std::getenv("CDB_DATA_DIR")) {
+    cfg.data_dir = env_dir;
   }
 
-  cdb_t *db = cdb_open(nullptr);
+  for (int i = 1; i < argc; ++i) {
+    std::string arg = argv[i];
+    if (arg == "--bind" && i + 1 < argc) {
+      cfg.bind_addr = argv[++i];
+    } else if (arg == "--port" && i + 1 < argc) {
+      cfg.port = std::atoi(argv[++i]);
+    } else if (arg == "--read-only") {
+      cfg.read_only = true;
+    } else if (arg == "--auth-token" && i + 1 < argc) {
+      cfg.auth_token = argv[++i];
+    } else if (arg == "--data-dir" && i + 1 < argc) {
+      cfg.data_dir = argv[++i];
+    } else if (!arg.empty() && arg[0] >= '0' && arg[0] <= '9') {
+      cfg.port = std::atoi(arg.c_str());
+    }
+  }
+
+  cdb_t *db = cdb_open(cfg.data_dir.empty() ? nullptr : cfg.data_dir.c_str());
   if (!db) {
     std::cerr << "Failed to initialize Custom DB engine" << std::endl;
     return 1;
   }
-  cdb_reset(db, 1);
+  if (!cfg.read_only) {
+    cdb_reset(db, 1);
+  }
 
   int server_fd = socket(AF_INET, SOCK_STREAM, 0);
   if (server_fd < 0) {
@@ -318,13 +488,18 @@ int main(int argc, char *argv[]) {
 
   sockaddr_in server_addr{};
   server_addr.sin_family = AF_INET;
-  server_addr.sin_port = htons(static_cast<uint16_t>(port));
-  server_addr.sin_addr.s_addr = htonl(INADDR_ANY);
+  server_addr.sin_port = htons(static_cast<uint16_t>(cfg.port));
+  if (inet_pton(AF_INET, cfg.bind_addr.c_str(), &server_addr.sin_addr) != 1) {
+    std::cerr << "Invalid --bind IPv4 address: " << cfg.bind_addr << std::endl;
+    close(server_fd);
+    cdb_close(db);
+    return 1;
+  }
 
   if (bind(server_fd, reinterpret_cast<struct sockaddr *>(&server_addr),
            sizeof(server_addr)) < 0) {
-    std::cerr << "Failed to bind socket on 0.0.0.0:" << port << ": "
-              << strerror(errno) << std::endl;
+    std::cerr << "Failed to bind socket on " << cfg.bind_addr << ":" << cfg.port
+              << ": " << strerror(errno) << std::endl;
     close(server_fd);
     cdb_close(db);
     return 1;
@@ -337,7 +512,9 @@ int main(int argc, char *argv[]) {
     return 1;
   }
 
-  std::cout << "Custom DB listening on http://0.0.0.0:" << port << std::endl;
+  std::cout << "Custom DB listening on http://" << cfg.bind_addr << ":"
+            << cfg.port << (cfg.read_only ? " [READ-ONLY]" : "")
+            << (cfg.auth_token.empty() ? "" : " [AUTH]") << std::endl;
 
   while (true) {
     sockaddr_in client_addr{};
@@ -351,8 +528,8 @@ int main(int argc, char *argv[]) {
       break;
     }
 
-    std::thread([client_fd, db]() {
-      handleClientConnection(client_fd, db);
+    std::thread([client_fd, db, &cfg]() {
+      handleClientConnection(client_fd, db, cfg);
     }).detach();
   }
 

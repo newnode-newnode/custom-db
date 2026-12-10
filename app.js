@@ -919,6 +919,7 @@ class WorkbenchApp {
     this.statusPill = document.getElementById('engine-status-pill');
     this.statusText = document.getElementById('engine-status-text');
     this.btnReconnect = document.getElementById('btn-reconnect');
+    this.btnAuthToken = document.getElementById('btn-auth-token');
     this.btnSwitchEngine = document.getElementById('btn-switch-engine');
 
     // Telemetry
@@ -995,6 +996,20 @@ class WorkbenchApp {
 
   bindEvents() {
     this.btnReconnect.addEventListener('click', () => this.detectEngine(true));
+    if (this.btnAuthToken) {
+      this.btnAuthToken.addEventListener('click', () => {
+        const cur = localStorage.getItem('cdb_api_token') || '';
+        const next = window.prompt('Enter API Bearer Token (leave empty to clear):', cur);
+        if (next !== null) {
+          if (next.trim()) {
+            localStorage.setItem('cdb_api_token', next.trim());
+          } else {
+            localStorage.removeItem('cdb_api_token');
+          }
+          this.detectEngine(true);
+        }
+      });
+    }
     this.btnSwitchEngine.addEventListener('click', () => this.toggleEngine());
 
     // REPL Focus & Keyboard
@@ -1203,6 +1218,11 @@ class WorkbenchApp {
     }
   }
 
+  authHeaders(extra = {}) {
+    const tok = localStorage.getItem('cdb_api_token') || '';
+    return tok ? { ...extra, 'Authorization': `Bearer ${tok}` } : { ...extra };
+  }
+
   // Engine Auto-Ping & Toggle
   async detectEngine(notify = false) {
     this.statusPill.className = 'status-pill status-connecting';
@@ -1211,7 +1231,10 @@ class WorkbenchApp {
     try {
       const ctrl = new AbortController();
       const tid = setTimeout(() => ctrl.abort(), 1200);
-      const res = await fetch(`${this.serverUrl}/catalog`, { signal: ctrl.signal });
+      const res = await fetch(`${this.serverUrl}/catalog`, {
+        headers: this.authHeaders(),
+        signal: ctrl.signal
+      });
       clearTimeout(tid);
 
       if (res.ok) {
@@ -1251,7 +1274,7 @@ class WorkbenchApp {
       try {
         const resp = await fetch(`${this.serverUrl}/query`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: this.authHeaders({ 'Content-Type': 'application/json' }),
           body: JSON.stringify({ sql })
         });
         result = await resp.json();
@@ -2185,7 +2208,7 @@ class WorkbenchApp {
   async refreshCatalog() {
     if (this.activeEngine === ENGINE_MODE.NATIVE) {
       try {
-        const resp = await fetch(`${this.serverUrl}/catalog`);
+        const resp = await fetch(`${this.serverUrl}/catalog`, { headers: this.authHeaders() });
         const res = await resp.json();
         this.updateState(res);
       } catch (err) {
@@ -2298,7 +2321,7 @@ class WorkbenchApp {
 
   async createCheckpoint() {
     if (this.activeEngine === ENGINE_MODE.NATIVE) {
-      const resp = await fetch(`${this.serverUrl}/checkpoint`, { method: 'POST' });
+      const resp = await fetch(`${this.serverUrl}/checkpoint`, { method: 'POST', headers: this.authHeaders() });
       const res = await resp.json();
       this.updateState(res);
     }
@@ -2308,7 +2331,7 @@ class WorkbenchApp {
   async simulateCrashAndRecover() {
     let res;
     if (this.activeEngine === ENGINE_MODE.NATIVE) {
-      const resp = await fetch(`${this.serverUrl}/crash_recovery`, { method: 'POST' });
+      const resp = await fetch(`${this.serverUrl}/crash_recovery`, { method: 'POST', headers: this.authHeaders() });
       res = await resp.json();
     } else {
       this.jsEngine.reset();
@@ -2320,7 +2343,7 @@ class WorkbenchApp {
 
   async resetDatabase() {
     if (this.activeEngine === ENGINE_MODE.NATIVE) {
-      const resp = await fetch(`${this.serverUrl}/reset?reseed=1`, { method: 'POST' });
+      const resp = await fetch(`${this.serverUrl}/reset?reseed=1`, { method: 'POST', headers: this.authHeaders() });
       const res = await resp.json();
       this.updateState(res);
     } else {
