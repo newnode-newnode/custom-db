@@ -1243,7 +1243,7 @@ class WorkbenchApp {
         this.statusText.textContent = `C++ NATIVE ENGINE (${window.location.port || 'HTTPS'})`;
         const data = await res.json();
         this.updateState(data);
-        if (notify) this.addReplEntry('System', 'Connected to C++ Native Engine at 127.0.0.1:8080');
+        if (notify) this.addReplEntry('System', `Connected to C++ Native Engine at ${window.location.host}`);
         return;
       }
     } catch (e) { }

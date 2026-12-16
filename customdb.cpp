@@ -1754,7 +1754,13 @@ public:
       std::string stmt_kw = (tokens[pos].type == TokenType::IDENT)
                                 ? toUpper(tokens[pos].text)
                                 : "";
-      QueryResult r = executeStatement(tokens, pos);
+      QueryResult r;
+      try {
+        r = executeStatement(tokens, pos);
+      } catch (const std::exception &ex) {
+        r.ok = false;
+        r.error = ex.what();
+      }
       for (auto &l : r.logs)
         combined.logs.push_back(std::move(l));
       if (!r.ok) {
@@ -2243,9 +2249,9 @@ public:
       if (pos < tokens.size() && tokens[pos].type == TokenType::SEMICOLON)
         pos++;
 
+      table.addColumn(col);
       wal.appendFrame(WAL_OP_ALTER_TABLE_ADD, active_tx.tx_id,
                       tbl_name + " ADD " + col.name);
-      table.addColumn(col);
       res.logs.push_back("[ALTER TABLE] Added column '" + col.name +
                          "' to table '" + tbl_name + "' in O(1)");
       res.affected_table = tbl_name;
