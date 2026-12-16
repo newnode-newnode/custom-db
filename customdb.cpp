@@ -2584,7 +2584,7 @@ public:
       return res;
     }
 
-    {
+    if (!replaying_wal) {
       std::string bpay;
       WalCodec::putStr(bpay, tbl_name);
       WalCodec::putU32(bpay, new_row->row_id);
@@ -2783,7 +2783,7 @@ public:
             table.pools[set_col_idx]->intern(new_val, r_id, is_new);
         cell.pushSlot(pv, append_meta);
         cell.state = CELL_POPULATED;
-        {
+        if (!replaying_wal) {
           std::string bpay;
           WalCodec::putStr(bpay, tbl_name);
           WalCodec::putStr(bpay, set_col);
@@ -2803,7 +2803,7 @@ public:
             if (cell.count == 0)
               cell.state = CELL_EMPTY_LIST;
             table.pools[set_col_idx]->release(old_pv, r_id);
-            {
+            if (!replaying_wal) {
               std::string bpay;
               WalCodec::putStr(bpay, tbl_name);
               WalCodec::putStr(bpay, set_col);
@@ -2834,7 +2834,7 @@ public:
           res.logs.push_back("[CoW SWAP] Replaced cell with " +
                              valueToString(new_val) + " at " + pv->addrHex());
         }
-        {
+        if (!replaying_wal) {
           std::string bpay;
           WalCodec::putStr(bpay, tbl_name);
           WalCodec::putStr(bpay, set_col);
@@ -3007,7 +3007,7 @@ public:
       res.logs.push_back("[SLOT RECYCLE] RowID=" + std::to_string(r_id) +
                          " returned to free_row_slots stack");
       count_deleted++;
-      {
+      if (!replaying_wal) {
         std::string bpay;
         WalCodec::putStr(bpay, tbl_name);
         WalCodec::putU32(bpay, r_id);
